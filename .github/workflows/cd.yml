@@ -17,7 +17,6 @@ on:
         required: true
         type: choice
         options:
-          - development
           - production
 
 permissions:
@@ -27,7 +26,6 @@ permissions:
 jobs:
   deploy:
     if: >-
-      (inputs.environment == 'development' && github.ref_name == 'dev') ||
       (inputs.environment == 'production' && github.ref_name == 'main')
     name: Build and deploy to ${{ inputs.environment }}
     runs-on: ubuntu-latest
