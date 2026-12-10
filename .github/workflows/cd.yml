@@ -1,99 +1,98 @@
-name: CD
-
+name: Publish Pi production image
 on:
   workflow_call:
-    inputs:
-      environment:
-        description: Deployment environment
-        required: true
-        type: string
-
-  # Parameter Store 값만 바꾼 뒤
-  # 코드 변경 없이 수동 재배포할 때 사용
-  workflow_dispatch:
-    inputs:
-      environment:
-        description: Deployment environment
-        required: true
-        type: choice
-        options:
-          - development
-          - production
-
 permissions:
-  id-token: write
   contents: read
-
 jobs:
-  deploy:
-    if: >-
-      (inputs.environment == 'development' && github.ref_name == 'dev') ||
-      (inputs.environment == 'production' && github.ref_name == 'main')
-    name: Build and deploy to ${{ inputs.environment }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    concurrency:
-      group: backend-deploy-${{ inputs.environment }}
-      cancel-in-progress: false
-
-    environment:
-      name: ${{ inputs.environment }}
-      url: ${{ inputs.environment == 'production' && 'https://api.momentory.co.kr' || 'https://dev.momentory.co.kr' }}
-
+  publish-prod:
+    name: Publish prod ARM64
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'soma-momentory/momentory-be' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     env:
-      DEPLOY_SHA: ${{ github.sha }}
-      ECS_TASK_DEFINITION: ${{ inputs.environment == 'production' && 'ecs-task-definition.json' || 'ecs-task-definition-dev.json' }}
-      ECS_SERVICE: ${{ inputs.environment == 'production' && vars.ECS_SERVICE || vars.ECS_DEV_SERVICE }}
-      ECS_CONTAINER_NAME: Main
-
+      IMAGE: ghcr.io/soma-momentory/momentory-be-prod
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ env.DEPLOY_SHA }}
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-
-      - name: Log in to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Build and push Docker image
-        id: build-image
-        env:
-          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          REPOSITORY: ${{ vars.ECR_REPOSITORY }}
-          IMAGE_TAG: ${{ env.DEPLOY_SHA }}
+          persist-credentials: false
+      - name: Build in an isolated ARM64 container
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = aarch64
+          dir="$RUNNER_TEMP/only-jar"
+          mkdir -m 700 "$dir"
+          cid=$(docker create -i --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 --workdir /tmp \
+            -e GRADLE_USER_HOME=/tmp/gradle-home eclipse-temurin@sha256:a14e5d52d41c864d4ca5fdea9d31d3f09efc2c4114a6f53c182204153ee6e73c \
+            sh -ec 'mkdir src && cd src && tar xf - && sh gradlew bootJar --no-daemon && cp build/libs/*.jar /tmp/app.jar')
+          trap 'docker rm -fv "$cid" >/dev/null' EXIT
+          git archive "$GITHUB_SHA" gradle gradlew gradle.properties build.gradle.kts settings.gradle.kts src/main |
+            docker start -ai "$cid" >/dev/null 2>&1
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$cid")" = 0
+          docker cp "$cid:/tmp/app.jar" "$dir/app.jar"
+          cd "$dir"
+          test -f app.jar && test ! -L app.jar || exit 1
+          python3 - <<'PY'
+          import zipfile, os
+          if not 1000000 < os.stat('app.jar').st_size < 250000000: raise SystemExit(1)
+          with zipfile.ZipFile('app.jar') as z:
+              names = z.namelist()
+              if len(names) != len(set(names)) or sum(i.file_size for i in z.infolist()) > 400000000: raise SystemExit(1)
+              if 'org/springframework/boot/loader/launch/JarLauncher.class' not in names or z.testzip(): raise SystemExit(1)
+              for name in names:
+                  base = name.lower().split('/')[-1]
+                  if base.startswith('.env') or base in ('id_rsa','id_ed25519','credentials') or base.endswith(('.key','.pem','.p12','.jks')): raise SystemExit(1)
+          PY
+          jar=$(sha256sum app.jar | cut -d' ' -f1)
+          docker build --network=none --platform=linux/arm64 --provenance=false --sbom=false \
+            -t "$IMAGE:$GITHUB_SHA-$GITHUB_RUN_ID" -f - . <<EOF
+          FROM eclipse-temurin@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
+          LABEL org.opencontainers.image.source=https://github.com/soma-momentory/momentory-be org.opencontainers.image.revision=$GITHUB_SHA kr.momentory.ci-run=$GITHUB_RUN_ID kr.momentory.jar-sha256=$jar
+          COPY --chmod=0444 app.jar /app.jar
+          USER 10001:10001
+          ENTRYPOINT ["java","-Duser.timezone=Asia/Seoul","-jar","/app.jar"]
+          EOF
+      - id: publish
+        name: Publish immutable prod receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          private_package() {
+            python3 - "$1" <<'PY'
+          import http.client, json, os, sys
+          c = http.client.HTTPSConnection("api.github.com", timeout=12)
+          c.request("GET", "/orgs/soma-momentory/packages/container/momentory-be-prod",
+                    headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"], "User-Agent": "momentory-prod"})
+          r = c.getresponse()
+          if r.status == 404 and sys.argv[1] == "before": sys.exit(0)
+          if r.status != 200: sys.exit(1)
+          p = json.loads(r.read())
+          if p.get("visibility") != "private" or p.get("name") != "momentory-be-prod" or (p.get("repository") or {}).get("id") != 1314465895: sys.exit(1)
+          PY
+          }
+          private_package before
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'docker logout ghcr.io >/dev/null 2>&1' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          digest=$(docker push "$IMAGE:$GITHUB_SHA-$GITHUB_RUN_ID" | sed -nE 's/^.*: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker buildx imagetools inspect "$IMAGE@$digest" --raw | python3 -c 'import json,sys; m=json.load(sys.stdin); sys.exit(0 if "layers" in m and "manifests" not in m else 1)'
+          private_package after
+          unset GH_TOKEN
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-          IMAGE_URI="$REGISTRY/$REPOSITORY:$IMAGE_TAG"
-
-          docker build \
-            --tag "$IMAGE_URI" \
-            .
-
-          docker push "$IMAGE_URI"
-
-          echo "image=$IMAGE_URI" >> "$GITHUB_OUTPUT"
-
-      - name: Render ECS task definition
-        id: task-definition
-        uses: aws-actions/amazon-ecs-render-task-definition@v1
-        with:
-          task-definition: ${{ env.ECS_TASK_DEFINITION }}
-          container-name: ${{ env.ECS_CONTAINER_NAME }}
-          image: ${{ steps.build-image.outputs.image }}
-
-      - name: Deploy to Amazon ECS
-        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
-        with:
-          task-definition: ${{ steps.task-definition.outputs.task-definition }}
-          cluster: ${{ vars.ECS_CLUSTER }}
-          service: ${{ env.ECS_SERVICE }}
-          wait-for-service-stability: true
-          wait-max-delay-seconds: 15
+  receipt-prod:
+    name: Prod image ${{ needs.publish-prod.outputs.digest }}
+    needs: publish-prod
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'soma-momentory/momentory-be' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04-arm
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - run: 'true'
