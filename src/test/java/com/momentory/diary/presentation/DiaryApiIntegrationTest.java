@@ -715,6 +715,29 @@ class DiaryApiIntegrationTest {
     }
 
     @Test
+    void resavingSameWrittenBodyKeepsCorrectedEventsWithoutCallingAi() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        var diary = com.momentory.diary.domain.Diary.write(user.getId(), "산책했다", Emotion.JOY);
+        diary.replaceEvents(diaryEventCodec.serialize(java.util.List.of(
+                new com.momentory.diary.domain.DiaryEvent("산책", "산책했다", java.util.List.of(Emotion.JOY)))));
+        long id = diaryRepository.saveAndFlush(diary).getId();
+        putEmotions(user, id, "{\"events\":[{\"eventId\":1,\"emotions\":[\"sad\"]}],\"unlinkedEmotions\":[]}")
+                .andExpect(status().isOk());
+        var before = diaryRepository.findById(id).orElseThrow();
+        String body = "{\"original\":\"산책했다\"}";
+        User other = userRepository.saveAndFlush(User.create());
+        mockMvc.perform(put("/api/v1/diaries/" + id).header(HttpHeaders.AUTHORIZATION, bearer(other))
+                        .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isNotFound());
+        mockMvc.perform(put("/api/v1/diaries/" + id).header(HttpHeaders.AUTHORIZATION, bearer(user))
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.events[0].emotions[0]").value("sad"));
+        org.mockito.Mockito.verifyNoInteractions(emotionExtractor);
+        var after = diaryRepository.findById(id).orElseThrow();
+        org.assertj.core.api.Assertions.assertThat(after.getEmotionSelectionJson()).isNotNull().isEqualTo(before.getEmotionSelectionJson());
+        org.assertj.core.api.Assertions.assertThat(after.getOriginalEmotionSelectionJson()).isNotNull().isEqualTo(before.getOriginalEmotionSelectionJson());
+    }
+
+    @Test
     void writtenBodyReplacementRefreshesEventsAndKeepsSelectedEmotions() throws Exception {
         User user = userRepository.saveAndFlush(User.create());
         var diary = com.momentory.diary.domain.Diary.write(user.getId(), "산책했다", Emotion.JOY);

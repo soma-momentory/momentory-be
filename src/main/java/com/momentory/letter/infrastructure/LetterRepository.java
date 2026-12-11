@@ -82,6 +82,8 @@ public interface LetterRepository extends JpaRepository<Letter, Long> {
     /** 이 날 전까지(열 수 있는) 가장 최근 편지. */
     Optional<Letter> findFirstByUserIdAndLetterDateLessThanOrderByLetterDateDesc(Long userId, LocalDate before);
 
-    /** 넘겨 보기 목록 — 하루 한 통이라 몇 해가 쌓여도 수백 행이다. */
-    List<Letter> findByUserIdAndLetterDateLessThanOrderByLetterDateDesc(Long userId, LocalDate before);
+    /** 목록에서는 편지 본문과 생성 상태를 읽지 않는다. */
+    record ListEntry(Long id, LocalDate letterDate, Instant openedAt) {}
+
+    List<ListEntry> findByUserIdAndLetterDateLessThanOrderByLetterDateDesc(Long userId, LocalDate before);
 }
