@@ -12,11 +12,12 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.momentory.diary.application.UnopenedLetterInvalidator;
 import com.momentory.letter.domain.Letter;
 
 import jakarta.persistence.LockModeType;
 
-public interface LetterRepository extends JpaRepository<Letter, Long> {
+public interface LetterRepository extends JpaRepository<Letter, Long>, UnopenedLetterInvalidator {
 
     /**
      * 회고를 마친 트랜잭션 안에서 「만들어야 함」 행을 남긴다. 같은 일기 · 같은 날이 두 번 와도
@@ -59,6 +60,7 @@ public interface LetterRepository extends JpaRepository<Letter, Long> {
     int claim(@Param("id") Long id, @Param("now") Instant now, @Param("stuckBefore") Instant stuckBefore);
 
     /** 일기를 고쳤다 — 이미 열어 본 편지는 다시 만들지 않는다. */
+    @Override
     @Modifying
     @Query("update Letter l set l.stale = true where l.diaryId = :diaryId and l.openedAt is null")
     int markStale(@Param("diaryId") Long diaryId);
