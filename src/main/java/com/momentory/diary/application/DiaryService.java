@@ -41,6 +41,11 @@ public class DiaryService {
     public DiaryView updateOriginal(Long userId, Long id, String original, String eventsJson) {
         Diary diary = diaryRepository.findForEmotionUpdate(id, userId)
                 .orElseThrow(DiaryNotFoundException::new);
+        return applyOriginal(diary, original, eventsJson);
+    }
+
+    private DiaryView applyOriginal(Diary diary, String original, String eventsJson) {
+        if (diary.getOriginal().equals(original)) return emotions.viewOf(diary);
         diary.updateOriginal(original);
         if (eventsJson != null) diary.replaceEvents(eventsJson);
         events.publishEvent(new DiaryOriginalUpdated(diary.getId()));
@@ -73,8 +78,6 @@ public class DiaryService {
         Diary diary = diaryRepository.findByRetrospectId(retrospectId)
                 .filter(d -> d.getUserId().equals(userId))
                 .orElseThrow(DiaryNotFoundException::new);
-        diary.updateOriginal(original);
-        events.publishEvent(new DiaryOriginalUpdated(diary.getId()));
-        return emotions.viewOf(diary);
+        return applyOriginal(diary, original, null);
     }
 }

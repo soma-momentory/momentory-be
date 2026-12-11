@@ -42,6 +42,7 @@ public class WrittenDiaryService {
 
     public DiaryView update(Long userId, Long id, String original) {
         DiaryView current = queries.getOne(userId, id);
+        if (current.original().equals(original)) return current;
         String events = current.retrospectId() == null ? extract(original) : null;
         return diaries.updateOriginal(userId, id, original, events);
     }
