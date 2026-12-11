@@ -17,6 +17,10 @@ public interface DiaryRepository extends JpaRepository<Diary, Long> {
     /** 그날의 회고에 딸린 일기 — 회고 한 벌에 하나뿐이다. */
     Optional<Diary> findByRetrospectId(Long retrospectId);
 
+    /** 같은 회고 본문의 중복 수정을 잠금 안에서 비교한다. */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    Optional<Diary> findByRetrospectIdAndUserId(Long retrospectId, Long userId);
+
     boolean existsByRetrospectId(Long retrospectId);
 
     /** 단건 조회 + 소유권 검증 — 남의 일기는 못 연다. */
