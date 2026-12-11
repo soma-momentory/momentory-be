@@ -25,6 +25,7 @@ import com.momentory.retrospect.domain.Message;
 import com.momentory.retrospect.domain.Phase;
 import com.momentory.retrospect.domain.RetrospectEndReason;
 import com.momentory.retrospect.domain.RetrospectState;
+import com.momentory.retrospect.domain.SafetyState;
 import com.momentory.retrospect.domain.ScheduleItem;
 import com.momentory.retrospect.domain.TodayAction;
 import com.momentory.retrospect.domain.TodayActionResult;
@@ -177,14 +178,15 @@ public class RetrospectEngine {
      * 「해 봤어요?」에 대한 답. 선택지를 고르면 결과를 기록(이벤트)하고 맞장구 + 원래 첫 질문을 잇는다.
      * 자유 입력이면 기록하지 않고 그 글로 일기 대화를 시작한다(단답 체크인의 자유 입력과 같다).
      */
-    private ReplyDto resolveTodayAction(RetrospectState state, TurnCommand command) {
+    private ReplyDto resolveTodayAction(RetrospectState state, TurnCommand command,
+            ApplicationEventPublisher events) {
         TodayAction action = state.todayAction();
         String label = resolveMany(state, command).stream().map(Choice::label)
                 .filter(TODAY_ACTION_ACKS::containsKey).findFirst().orElse(null);
         state.lastOptions(List.of());
         state.answerTodayAction();
         if (label == null) {
-            return handleDiaryTurn(state, command);
+            return handleDiaryTurn(state, command, events);
         }
         state.addUserMessage(label);
         // 이미 쉼터에서 해 본 사람은 무엇을 고르든 해 본 것이다. 카드는 이미 체크돼 있다.
@@ -275,7 +277,8 @@ public class RetrospectEngine {
      * 「해 보니 어땠어요?」에 글로 답했다 — 한 줄로 줄여 바람카드의 느낀 점으로 넘기고(이벤트) 원래 첫 질문을 잇는다.
      * 줄이는 데 실패하면 답을 그대로 남긴다. 이 답은 일기 턴을 쓰지 않는다.
      */
-    private ReplyDto recordTodayActionReflection(RetrospectState state, String content) {
+    private ReplyDto recordTodayActionReflection(RetrospectState state, String content,
+            ApplicationEventPublisher events) {
         TodayAction action = state.todayAction();
         String reflection = diaryChatAssistant.summarizeReflection(state, action.title(), content)
                 .filter(summary -> !summary.isBlank())
@@ -292,25 +295,40 @@ public class RetrospectEngine {
 
     // ── 턴 처리 진입점 ───────────────────────────────────────────────────
 
+    boolean isConversationInput(RetrospectState state, TurnCommand command) {
+        return command.hasContent() && !command.hasOptions() && !isStopRequest(command.content())
+                && !declinesAnotherTopic(state, command.content());
+    }
+
+    boolean requiresImmediateGuidance(TurnCommand command) {
+        return command.hasContent() && !command.hasOptions()
+                && safetyPolicy.scan(command.content()).level().stopsRetrospect();
+    }
+
     public ReplyDto handle(RetrospectState state, TurnCommand command) {
+        return handle(state, command, events);
+    }
+
+    ReplyDto handle(RetrospectState state, TurnCommand command, ApplicationEventPublisher events) {
         Phase phase = state.phase();
         if (phase.isTerminal()) {
             return ReplyDto.alreadyFinished(phase);
         }
         return switch (phase) {
-            case DIARY_CHAT -> handleDiaryTurn(state, command);
+            case DIARY_CHAT -> handleDiaryTurn(state, command, events);
             // 감정 탐색은 없앴다 — 배포 전에 사건 고르기 · 감정 · 바람 답을 기다리던 세션은 일기로 마무리한다.
             case AWAIT_BRANCH, EMOTION_EXPLORATION -> finishComplete(state, RetrospectEndReason.LEGACY_EXPLORATION);
-            case SAFETY_HOLD -> handleSafetyResume(state, command);
+            case SAFETY_HOLD -> handleSafetyResume(state, command, events);
             default -> ReplyDto.alreadyFinished(phase);
         };
     }
 
     // ── 일기 작성 채팅 ───────────────────────────────────────────────────
 
-    private ReplyDto handleDiaryTurn(RetrospectState state, TurnCommand command) {
+    private ReplyDto handleDiaryTurn(RetrospectState state, TurnCommand command,
+            ApplicationEventPublisher events) {
         if (state.awaitingTodayAction()) {
-            return resolveTodayAction(state, command);
+            return resolveTodayAction(state, command, events);
         }
         // 「해 보니 어땠어요?」의 답 — 건너뛰면 바로 첫 질문으로, 글로 답하면 안전 · 악용 점검을 거친 뒤 느낀 점으로 남긴다.
         boolean reflecting = state.awaitingTodayActionReflection();
@@ -324,7 +342,7 @@ public class RetrospectEngine {
         }
         // 단답 체크인을 띄운 상태면, 이 턴은 그 선택('일기 보러 갈래요' vs '조금 더')에 대한 답이다.
         if (!state.lastOptions().isEmpty()) {
-            return resolveDiaryCheckin(state, command);
+            return resolveDiaryCheckin(state, command, events);
         }
         if (!command.hasContent()) {
             return ReplyDto.question("편하게, 떠오르는 대로 적어주셔도 괜찮아요.", Phase.DIARY_CHAT,
@@ -333,7 +351,7 @@ public class RetrospectEngine {
         Message userMessage = state.addUserMessage(command.content());
 
         SafetyPolicy.ScanResult scan = safetyPolicy.scan(command.content());
-        mergeSafety(state, scan.level(), scan.flags(), userMessage.id());
+        mergeSafety(state, scan.level(), scan.flags(), userMessage.id(), events);
         // 규칙이 RISK 이상을 잡으면 AI 를 부르기 전에 바로 위기 안내로 간다. 예전에는 IMMINENT 만 여기서 멈추고
         // RISK 는 AI 응답이 온 뒤에 멈췄는데, AI 호출이 실패하면 그 분기를 건너뛰어 위기 안내 없이 대화가 이어졌다.
         // AI 가 규칙 등급을 낮출 수는 없으므로(누적은 최댓값) 앞당겨도 성공했을 때의 결과는 같다.
@@ -354,13 +372,13 @@ public class RetrospectEngine {
 
         // 그만하려는 말은 느낀 점이 아니다 — 아래의 종료 처리로 넘긴다.
         if (reflecting && !isStopRequest(command.content())) {
-            return recordTodayActionReflection(state, command.content());
+            return recordTodayActionReflection(state, command.content(), events);
         }
 
         // 전략 선택을 켠 계정은 여기서 전략 대화로 넘어가고, 아래의 옛 흐름을 거치지 않는다.
         // 「다른 기억」 질문에 없다고 답한 경우만 두 경로가 같이 쓴다 — 지금까지의 이야기로 정리한다.
         if (state.turnStrategyEnabled() && !declinesAnotherTopic(state, command.content())) {
-            return handleStrategyTurn(state, userMessage, command.content());
+            return handleStrategyTurn(state, userMessage, command.content(), events);
         }
 
         if (declinesAnotherTopic(state, command.content())) {
@@ -391,7 +409,7 @@ public class RetrospectEngine {
         Optional<DiaryTurn> ai = diaryChatAssistant.turn(state, command.content());
         if (ai.isPresent()) {
             DiaryTurn t = ai.get();
-            mergeSafety(state, t.safetyLevelOrNone(), t.safetyFlags(), userMessage.id());
+            mergeSafety(state, t.safetyLevelOrNone(), t.safetyFlags(), userMessage.id(), events);
             if (state.safety().level().stopsRetrospect()) {
                 return safetyReply(state);
             }
@@ -483,13 +501,14 @@ public class RetrospectEngine {
      * 전략 선택을 켠 계정의 일기 작성 턴 — 한 턴의 판단 · 전략 · 문장은 {@link StrategyDiaryChat} 이 만들고,
      * 여기서는 그 결과에 따라 단계만 옮긴다. 옛 고정 순서 · 5턴 상한 · 단답 체크인은 거치지 않는다.
      */
-    private ReplyDto handleStrategyTurn(RetrospectState state, Message userMessage, String content) {
+    private ReplyDto handleStrategyTurn(RetrospectState state, Message userMessage, String content,
+            ApplicationEventPublisher events) {
         // 첫 답변이거나, 무엇을 말할지 사용자에게 맡긴 뒤의 답변이면 「직전 응답에 대한 반응」을 보지 않는다 —
         // 그때 다른 얘기를 꺼내는 것은 바바의 말을 받아들이지 않은 것이 아니다.
         boolean noReaction = state.diaryTurn() == 0 || lastAssistantSaid(state, userMessage, KEEP_TALKING_INVITATION);
         StrategyDiaryChat.Outcome outcome = strategyChat.turn(state, userMessage, content, noReaction,
                 isStopRequest(content));
-        mergeSafety(state, outcome.safetyLevel(), outcome.safetyFlags(), userMessage.id());
+        mergeSafety(state, outcome.safetyLevel(), outcome.safetyFlags(), userMessage.id(), events);
         if (state.safety().level().stopsRetrospect()) {
             // 위기 안내가 바바의 말을 대신하므로 이 턴의 질문(기분 질문 포함)은 나가지 않았다.
             state.logQuestionSent(false);
@@ -701,7 +720,8 @@ public class RetrospectEngine {
      * 단답 체크인에 대한 응답 처리. 「이제 정리할래요」면 지금까지의 이야기로 일기를 정리해 마무리하고,
      * 그 외(「조금 더」·자유 입력)면 체크인을 접고 대화를 이어간다. 자유 입력이면 그 내용을 이번 답으로 삼는다.
      */
-    private ReplyDto resolveDiaryCheckin(RetrospectState state, TurnCommand command) {
+    private ReplyDto resolveDiaryCheckin(RetrospectState state, TurnCommand command,
+            ApplicationEventPublisher events) {
         // 「이제 정리할래요」(배포 전 세션의 「일기 보러 갈래요」도) → 일기를 만들고 마무리한다.
         String wrapUp = picked(state, command, WRAP_UP) ? WRAP_UP
                 : picked(state, command, GO_DIARY) ? GO_DIARY : null;
@@ -715,7 +735,7 @@ public class RetrospectEngine {
         state.lastOptions(List.of());
         // 자유 입력이면 그 답으로 대화를 이어간다(정상 일기 턴 처리로 넘긴다).
         if (command.hasContent() && !picked(state, command, KEEP_TALKING)) {
-            return handleDiaryTurn(state, command);
+            return handleDiaryTurn(state, command, events);
         }
         state.addUserMessage(KEEP_TALKING);
         // 전략 대화에서는 무엇을 더 이야기할지 사용자에게 맡긴다 — 다음 답변부터 다시 전략이 고른다.
@@ -822,7 +842,7 @@ public class RetrospectEngine {
     }
 
     private void mergeSafety(RetrospectState state, SafetyLevel level, List<String> flags,
-            String messageId) {
+            String messageId, ApplicationEventPublisher events) {
         boolean escalated = state.mergeSafety(level, flags, messageId);
         if (escalated) {
             events.publishEvent(new CrisisDetected(state.id(), state.safety().level(),
@@ -830,12 +850,21 @@ public class RetrospectEngine {
         }
     }
 
+    /** 최신 대화에 위기 발화와 안내만 덧붙인다. AI를 다시 부르지 않는다. */
+    ReplyDto holdAfterConcurrentTurn(RetrospectState latest, TurnCommand command, SafetyState detected) {
+        Message message = latest.addUserMessage(command.content());
+        mergeSafety(latest, detected.level(), detected.flags(), message.id(), events);
+        return safetyReply(latest);
+    }
+
     private ReplyDto safetyReply(RetrospectState state) {
         SafetyLevel level = state.safety().level();
         Guidance guidance = safetyPolicy.guidanceFor(level);
         String text = guidance != null ? guidance.render() : "잠시 멈추고 안전을 먼저 챙겨요.";
         state.addAssistantMessage(text);
-        state.holdForSafety();
+        if (state.phase() != Phase.SAFETY_HOLD) {
+            state.holdForSafety();
+        }
         return ReplyDto.safetyHold(text, level);
     }
 
@@ -850,10 +879,11 @@ public class RetrospectEngine {
      * 안내 뒤 처음 쓴 말이 곧 이어가기 요청으로 온다. 그 말(「아니 나는 괜찮다고」)을 버리고 질문만 다시 내면
      * 해명이 무시된 채 같은 질문이 반복됐다. 이 글도 보통 턴처럼 안전 점검을 다시 거친다.
      */
-    private ReplyDto handleSafetyResume(RetrospectState state, TurnCommand command) {
+    private ReplyDto handleSafetyResume(RetrospectState state, TurnCommand command,
+            ApplicationEventPublisher events) {
         Phase resumed = state.resumeFromHold();
         if (resumed == Phase.DIARY_CHAT && command.hasContent()) {
-            return handleDiaryTurn(state, command);
+            return handleDiaryTurn(state, command, events);
         }
         String question = lastQuestionBeforeHold(state);
         if (question != null && !question.isBlank()) {
@@ -862,7 +892,7 @@ public class RetrospectEngine {
         }
         return switch (resumed) {
             case AWAIT_BRANCH, EMOTION_EXPLORATION -> finishComplete(state, RetrospectEndReason.LEGACY_EXPLORATION);
-            default -> handleDiaryTurn(state, command);
+            default -> handleDiaryTurn(state, command, events);
         };
     }
 

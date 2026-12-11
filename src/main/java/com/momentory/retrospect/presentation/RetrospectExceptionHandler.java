@@ -8,6 +8,7 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import com.momentory.common.presentation.ApiErrorResponse;
 import com.momentory.retrospect.application.AlreadyRetrospectedTodayException;
 import com.momentory.retrospect.application.RetrospectSessionNotFoundException;
+import com.momentory.retrospect.application.StaleTurnException;
 
 @RestControllerAdvice(assignableTypes = RetrospectController.class)
 public class RetrospectExceptionHandler {
@@ -23,6 +24,11 @@ public class RetrospectExceptionHandler {
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(new ApiErrorResponse("ALREADY_RETROSPECTED_TODAY",
                         "오늘은 이미 회고를 완료했어요. 회고는 하루에 한 번만 할 수 있어요."));
+    }
+
+    @ExceptionHandler(StaleTurnException.class)
+    ResponseEntity<ApiErrorResponse> handleStaleTurn() {
+        return ResponseEntity.badRequest().body(new ApiErrorResponse("INVALID_REQUEST", "잘못된 요청입니다."));
     }
 
     @ExceptionHandler(InvalidStartException.class)

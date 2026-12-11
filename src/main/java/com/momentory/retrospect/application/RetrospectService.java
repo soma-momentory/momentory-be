@@ -9,12 +9,19 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.momentory.actioncard.application.ActionCardQueryService;
 import com.momentory.common.time.DayBoundary;
 import com.momentory.diary.application.DiaryQueryService;
@@ -52,6 +59,12 @@ import com.momentory.user.infrastructure.UserRepository;
 @Service
 public class RetrospectService {
 
+    private record SessionKey(Long userId, Long retrospectId) {
+    }
+
+    // 대기 중인 요청이 붙잡고 있는 잠금은 만료시키지 않는다. 사용이 끝나면 GC가 회수한다.
+    private final Cache<SessionKey, ReentrantLock> turnLocks = Caffeine.newBuilder().weakValues().build();
+    private final TransactionTemplate transactions;
     private final RetrospectEngine engine;
     private final RetrospectRepository retrospectRepository;
     private final DiaryQueryService diaryQueryService;
@@ -71,7 +84,8 @@ public class RetrospectService {
     private final Set<Long> strategyUserIds;
     private final boolean strategyAllUsers;
 
-    public RetrospectService(RetrospectEngine engine, RetrospectRepository retrospectRepository,
+    public RetrospectService(TransactionTemplate transactions, RetrospectEngine engine,
+            RetrospectRepository retrospectRepository,
             DiaryQueryService diaryQueryService, ActionCardQueryService actionCardQueryService,
             PriorActionCardRecommender priorActionCardRecommender,
             RetrospectStateCodec codec, UserRepository userRepository,
@@ -82,6 +96,7 @@ public class RetrospectService {
             @Value("${momentory.judge.user-ids:}") Set<Long> judgeUserIds,
             @Value("${momentory.strategy.user-ids:}") Set<Long> strategyUserIds,
             @Value("${momentory.strategy.all-users:false}") boolean strategyAllUsers) {
+        this.transactions = transactions;
         this.engine = engine;
         this.retrospectRepository = retrospectRepository;
         this.diaryQueryService = diaryQueryService;
@@ -173,16 +188,58 @@ public class RetrospectService {
                 });
     }
 
-    /** 한 턴 진행 — 세션을 불러 엔진을 돌리고 갱신된 상태를 저장한다. */
-    @Transactional
+    /** 조회와 저장 사이에 AI를 기다리는 동안에는 연결을 빌리지 않는다. */
+    @Transactional(propagation = Propagation.NEVER)
     public ReplyDto handle(Long userId, Long id, TurnCommand command) {
-        Retrospect entity = requireSession(userId, id);
-        // 끝난 세션에 들어온 턴은 대화가 아니다(엔진이 「이미 끝났다」고만 답한다).
-        if (entity.getStatus() == RetrospectStatus.IN_PROGRESS) {
-            entity.recordUserTurn(Instant.now());
+        // 같은 사용자의 같은 회고만 순서대로 처리한다. 대기 중에는 DB 연결을 점유하지 않는다.
+        ReentrantLock lock = turnLocks.get(new SessionKey(userId, id), key -> new ReentrantLock(true));
+        Retrospect queued = null;
+        try {
+            if (!lock.tryLock(0, TimeUnit.SECONDS)) {
+                queued = transactions.execute(tx -> requireSession(userId, id));
+                // 위기 발화는 앞선 AI 호출이 회고를 완료하기 전에 즉시 처리한다.
+                if (engine.requiresImmediateGuidance(command)) {
+                    return processTurn(queued, command);
+                }
+                lock.lockInterruptibly();
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("회고 요청 대기가 중단됐습니다.");
         }
+        try {
+            Retrospect current = transactions.execute(tx -> requireSession(userId, id));
+            if (queued != null && queued.getStatus() == RetrospectStatus.IN_PROGRESS
+                    && current.getStatus() != RetrospectStatus.IN_PROGRESS
+                    && engine.isConversationInput(codec.deserialize(queued.getStateJson()), command)) {
+                // 접수 당시 진행 중이던 발화는 기존 안전 평가를 한 번 받는다. 완료 상태를 다시 열지는 않는다.
+                return processTurn(queued, command);
+            }
+            if (queued != null && current.getStatus() == RetrospectStatus.IN_PROGRESS && changed(queued, current)) {
+                // 이전 질문의 선택지 번호를 재사용하거나, 보지 못한 위기 안내를 자동 해제하지 않는다.
+                if (command.hasOptions() || !command.hasContent()
+                        || codec.deserialize(current.getStateJson()).phase() == Phase.SAFETY_HOLD) {
+                    throw new StaleTurnException();
+                }
+            }
+            return processTurn(current, command);
+        } finally {
+            lock.unlock();
+        }
+    }
 
-        RetrospectState state = codec.deserialize(entity.getStateJson());
+    private static boolean changed(Retrospect original, Retrospect current) {
+        return !current.getUpdatedAt().equals(original.getUpdatedAt())
+                || !current.getStateJson().equals(original.getStateJson());
+    }
+
+    private ReplyDto processTurn(Retrospect original, TurnCommand command) {
+        Long userId = original.getUserId();
+        Instant receivedAt = Instant.now();
+        RetrospectState state = codec.deserialize(original.getStateJson());
+        if (state.phase().isTerminal()) {
+            return ReplyDto.alreadyFinished(state.phase());
+        }
         // 행동 추천 스텝에서만(지연) 부른다 — actioncard 컨텍스트가 비슷한 상황 이전 카드를 찾는다.
         state.priorCardFinder(situation -> priorActionCardRecommender.findSimilar(userId, situation));
         // 턴 판단은 대상 계정에만 켠다 — 대화 원문이 외부 판단 모델로 나가기 때문이다.
@@ -193,7 +250,37 @@ public class RetrospectService {
         if (strategyEnabledFor(userId)) {
             state.enableTurnStrategy();
         }
-        ReplyDto reply = engine.handle(state, command);
+        // 오늘의 작은 일 등 동기 리스너의 변경도 세션과 함께 커밋한다.
+        List<Object> events = new ArrayList<>();
+        ReplyDto reply = engine.handle(state, command, events::add);
+        return transactions.execute(tx -> {
+            Retrospect entity = retrospectRepository.findForTurnUpdate(original.getId(), userId)
+                    .orElseThrow(RetrospectSessionNotFoundException::new);
+            // 다른 인스턴스가 처리한 경우에도 이전 상태로 덮어쓰거나 AI를 다시 호출하지 않는다.
+            if (entity.getStatus() != RetrospectStatus.IN_PROGRESS || changed(original, entity)) {
+                RetrospectState latest = codec.deserialize(entity.getStateJson());
+                if (state.phase() == Phase.SAFETY_HOLD) {
+                    // 늦게 감지된 위기도 안내한다. 이미 완료한 회고는 다시 열지 않는다.
+                    if (latest.phase().isTerminal()) {
+                        recordCrisis(entity, state);
+                        return reply;
+                    }
+                    ReplyDto guidance = engine.holdAfterConcurrentTurn(latest, command, state.safety());
+                    entity.recordUserTurn(Instant.now());
+                    return saveTurn(entity, latest, guidance);
+                }
+                if (latest.phase().isTerminal()) {
+                    return ReplyDto.alreadyFinished(latest.phase());
+                }
+                throw new StaleTurnException();
+            }
+            entity.recordUserTurn(receivedAt);
+            events.forEach(eventPublisher::publishEvent);
+            return saveTurn(entity, state, reply);
+        });
+    }
+
+    private ReplyDto saveTurn(Retrospect entity, RetrospectState state, ReplyDto reply) {
         recordCrisis(entity, state);
         List<TurnJudgmentLog> judgmentLogs = state.drainJudgmentLogs();
         turnJudgments.record(entity.getUserId(), entity.getId(), judgmentLogs);
