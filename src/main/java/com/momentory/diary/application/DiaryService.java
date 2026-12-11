@@ -18,9 +18,11 @@ public class DiaryService {
     private final ApplicationEventPublisher events;
     private final DiaryCreationGuard creationGuard;
     private final DiaryEmotionService emotions;
+    private final UnopenedLetterInvalidator unopenedLetters;
 
     public DiaryService(DiaryRepository diaryRepository, ApplicationEventPublisher events,
-            DiaryCreationGuard creationGuard, DiaryEmotionService emotions) {
+            DiaryCreationGuard creationGuard, DiaryEmotionService emotions, UnopenedLetterInvalidator unopenedLetters) {
+        this.unopenedLetters = unopenedLetters;
         this.emotions = emotions;
         this.diaryRepository = diaryRepository;
         this.events = events;
@@ -41,8 +43,14 @@ public class DiaryService {
     public DiaryView updateOriginal(Long userId, Long id, String original, String eventsJson) {
         Diary diary = diaryRepository.findForEmotionUpdate(id, userId)
                 .orElseThrow(DiaryNotFoundException::new);
+        return applyOriginal(diary, original, eventsJson);
+    }
+
+    private DiaryView applyOriginal(Diary diary, String original, String eventsJson) {
+        if (diary.getOriginal().equals(original)) return emotions.viewOf(diary);
         diary.updateOriginal(original);
         if (eventsJson != null) diary.replaceEvents(eventsJson);
+        unopenedLetters.markStale(diary.getId());
         events.publishEvent(new DiaryOriginalUpdated(diary.getId()));
         return emotions.viewOf(diary);
     }
@@ -66,15 +74,12 @@ public class DiaryService {
      *
      * <p>회고로 만든 일기는 이미 서버에 있고(LLM 원본), 클라이언트는 일기의 id 가 아니라 회고 세션
      * id({@code retrospectId})를 들고 있으므로 그 열쇠로 찾는다. 회고 한 벌에 일기 하나라 유일하다.
-     * 소유권은 조회한 일기의 {@code userId} 로 검증한다(남의 회고면 없는 것처럼 404).
+     * 소유권은 조회 조건의 {@code userId} 로 검증한다(남의 회고면 없는 것처럼 404).
      */
     @Transactional
     public DiaryView updateOriginalByRetrospect(Long userId, Long retrospectId, String original) {
-        Diary diary = diaryRepository.findByRetrospectId(retrospectId)
-                .filter(d -> d.getUserId().equals(userId))
+        Diary diary = diaryRepository.findByRetrospectIdAndUserId(retrospectId, userId)
                 .orElseThrow(DiaryNotFoundException::new);
-        diary.updateOriginal(original);
-        events.publishEvent(new DiaryOriginalUpdated(diary.getId()));
-        return emotions.viewOf(diary);
+        return applyOriginal(diary, original, null);
     }
 }

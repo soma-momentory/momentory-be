@@ -12,11 +12,12 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.momentory.diary.application.UnopenedLetterInvalidator;
 import com.momentory.letter.domain.Letter;
 
 import jakarta.persistence.LockModeType;
 
-public interface LetterRepository extends JpaRepository<Letter, Long> {
+public interface LetterRepository extends JpaRepository<Letter, Long>, UnopenedLetterInvalidator {
 
     /**
      * 회고를 마친 트랜잭션 안에서 「만들어야 함」 행을 남긴다. 같은 일기 · 같은 날이 두 번 와도
@@ -59,6 +60,7 @@ public interface LetterRepository extends JpaRepository<Letter, Long> {
     int claim(@Param("id") Long id, @Param("now") Instant now, @Param("stuckBefore") Instant stuckBefore);
 
     /** 일기를 고쳤다 — 이미 열어 본 편지는 다시 만들지 않는다. */
+    @Override
     @Modifying
     @Query("update Letter l set l.stale = true where l.diaryId = :diaryId and l.openedAt is null")
     int markStale(@Param("diaryId") Long diaryId);
@@ -82,6 +84,8 @@ public interface LetterRepository extends JpaRepository<Letter, Long> {
     /** 이 날 전까지(열 수 있는) 가장 최근 편지. */
     Optional<Letter> findFirstByUserIdAndLetterDateLessThanOrderByLetterDateDesc(Long userId, LocalDate before);
 
-    /** 넘겨 보기 목록 — 하루 한 통이라 몇 해가 쌓여도 수백 행이다. */
-    List<Letter> findByUserIdAndLetterDateLessThanOrderByLetterDateDesc(Long userId, LocalDate before);
+    /** 목록에서는 편지 본문과 생성 상태를 읽지 않는다. */
+    record ListEntry(Long id, LocalDate letterDate, Instant openedAt) {}
+
+    List<ListEntry> findByUserIdAndLetterDateLessThanOrderByLetterDateDesc(Long userId, LocalDate before);
 }

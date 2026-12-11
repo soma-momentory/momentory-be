@@ -441,9 +441,12 @@ class OpenApiContractIntegrationTest {
         assertNoResponseContent(apiDocs, "/api/v1/retrospect/current", "get", "204");
         assertErrorExample(apiDocs, "/api/v1/retrospect/current", "get", "401", "ApiErrorResponse", "AUTHENTICATION_REQUIRED", "AUTHENTICATION_REQUIRED", "인증이 필요합니다.");
 
+        assertThat(apiDocs.at("/paths/~1api~1v1~1retrospect~1{id}~1messages/post/responses/400/description").asText())
+                .contains("다른 메시지로 진행된 회고");
         assertResponseSchema(apiDocs, "/api/v1/retrospect/{id}/messages", "post", "200", "ReplyDto");
         assertErrorExample(apiDocs, "/api/v1/retrospect/{id}/messages", "post", "400", "ApiErrorResponse", "INVALID_REQUEST", "INVALID_REQUEST", "잘못된 요청입니다.");
         assertErrorExample(apiDocs, "/api/v1/retrospect/{id}/messages", "post", "401", "ApiErrorResponse", "AUTHENTICATION_REQUIRED", "AUTHENTICATION_REQUIRED", "인증이 필요합니다.");
+        assertErrorExample(apiDocs, "/api/v1/retrospect/{id}/messages", "post", "409", "ApiErrorResponse", "ALREADY_RETROSPECTED_TODAY", "ALREADY_RETROSPECTED_TODAY", "오늘은 이미 회고를 완료했어요. 회고는 하루에 한 번만 할 수 있어요.");
         assertErrorExample(apiDocs, "/api/v1/retrospect/{id}/messages", "post", "404", "ApiErrorResponse", "RETROSPECT_SESSION_NOT_FOUND", "RETROSPECT_SESSION_NOT_FOUND", "회고 세션을 찾을 수 없습니다.");
 
         assertNoResponseContent(apiDocs, "/api/v1/diaries/{id}", "delete", "204");

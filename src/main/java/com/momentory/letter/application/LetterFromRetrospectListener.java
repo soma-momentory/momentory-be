@@ -76,12 +76,6 @@ public class LetterFromRetrospectListener {
         }));
     }
 
-    /** 일기를 고친 트랜잭션 안에서 표시한다 — 이미 열어 본 편지는 그대로 둔다. */
-    @EventListener
-    public void markStale(DiaryOriginalUpdated event) {
-        letterRepository.markStale(event.diaryId());
-    }
-
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void regenerate(DiaryOriginalUpdated event) {
         Long diaryId = event.diaryId();

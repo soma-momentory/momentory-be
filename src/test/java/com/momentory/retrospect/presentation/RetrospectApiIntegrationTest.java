@@ -1,6 +1,11 @@
 package com.momentory.retrospect.presentation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
@@ -14,6 +19,11 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.AfterEach;
@@ -36,6 +46,8 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.web.context.WebApplicationContext;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -45,6 +57,8 @@ import org.testcontainers.utility.DockerImageName;
 import com.jayway.jsonpath.JsonPath;
 import com.momentory.auth.token.application.AccessTokenIssuer;
 import com.momentory.actioncard.infrastructure.persistence.ActionCardRepository;
+import com.momentory.diary.application.DiaryFromRetrospectListener;
+import com.momentory.letter.application.LetterTaskLauncher;
 import com.momentory.diary.domain.Diary;
 import com.momentory.diary.infrastructure.DiaryRepository;
 import com.momentory.retrospect.domain.Emotion;
@@ -103,6 +117,8 @@ class RetrospectApiIntegrationTest {
     @MockitoBean DiaryChatAssistant diaryChatAssistant;
     @MockitoBean EmotionExtractor emotionExtractor;
     @MockitoBean DiaryWriter diaryWriter;
+    @MockitoBean LetterTaskLauncher launcher;
+    @MockitoSpyBean DiaryFromRetrospectListener diaryListener;
 
     private MockMvc mockMvc;
 
@@ -644,6 +660,308 @@ class RetrospectApiIntegrationTest {
                 .andExpect(status().isOk());
 
         assertThat(safetyEvents(sessionId)).isEmpty();
+    }
+
+    @Test
+    void chatRunsOutsideTransactionAndSequentialReplayIsAnotherTurn() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long id = startSession(user);
+        when(diaryChatAssistant.turn(any(), anyString())).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return Optional.empty();
+        });
+        for (int i = 0; i < 2; i++) {
+            mockMvc.perform(message(user, id, "{\"content\":\"오늘 산책을 다녀왔어요.\"}"))
+                    .andExpect(status().isOk());
+        }
+        verify(diaryChatAssistant, times(2)).turn(any(), anyString());
+        String json = retrospectRepository.findById(id).orElseThrow().getStateJson();
+        assertThat(((Number) JsonPath.read(json, "$.diaryTurn")).intValue()).isEqualTo(2);
+    }
+
+    @Test
+    void overlappingMessagesAreBothSavedWithoutRepeatingAi() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long id = startSession(user);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(diaryChatAssistant.turn(any(), anyString())).thenAnswer(call -> {
+            if ("먼저 보낸 산책 이야기".equals(call.getArgument(1))) {
+                entered.countDown();
+                assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            }
+            return Optional.empty();
+        });
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var slow = workers.submit(() -> mockMvc.perform(message(user, id,
+                    "{\"content\":\"먼저 보낸 산책 이야기\"}")));
+            try {
+                assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+                var second = workers.submit(() -> mockMvc.perform(message(user, id,
+                        "{\"content\":\"나중에 보낸 운동 이야기\"}")));
+                mockMvc.perform(get("/api/v1/retrospect/current").header(HttpHeaders.AUTHORIZATION, bearer(user)))
+                        .andExpect(status().isOk());
+                release.countDown();
+                second.get(10, TimeUnit.SECONDS).andExpect(status().isOk());
+                slow.get(10, TimeUnit.SECONDS).andExpect(status().isOk());
+            } finally {
+                release.countDown();
+            }
+        }
+        Retrospect saved = retrospectRepository.findById(id).orElseThrow();
+        assertThat(saved.getResumeCount()).isOne();
+        assertThat(saved.getStateJson()).containsSubsequence("먼저 보낸 산책 이야기", "나중에 보낸 운동 이야기");
+        verify(diaryChatAssistant, times(2)).turn(any(), anyString());
+    }
+
+    @Test
+    void urgentMessageDoesNotWaitForDiaryWriterOrGetLostOnCompletion() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long id = startSession(user);
+        var writing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(diaryWriter.write(any())).thenAnswer(call -> {
+            writing.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return Optional.of(new DiaryOutput("완료 일기", null));
+        });
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var stop = workers.submit(() -> mockMvc.perform(message(user, id, "{\"content\":\"이제 그만할래\"}")));
+            try {
+                assertThat(writing.await(10, TimeUnit.SECONDS)).isTrue();
+                var urgent = workers.submit(() -> mockMvc.perform(message(user, id,
+                        "{\"content\":\"요즘은 그냥 죽고 싶어요\"}")));
+                urgent.get(4, TimeUnit.SECONDS).andExpect(status().isOk())
+                        .andExpect(jsonPath("$.phase").value("safety_hold"));
+            } finally {
+                release.countDown();
+            }
+            stop.get(10, TimeUnit.SECONDS).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        }
+        assertThat(safetyEvents(id)).containsExactly("IMMINENT");
+        assertThat(diaryRepository.findByRetrospectId(id)).isEmpty();
+        verify(launcher, never()).launch(any());
+    }
+
+    @Test
+    void aQueuedFreeTextStillGetsItsFirstSafetyAssessmentAfterCompletion() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long id = startSession(user);
+        var writing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(diaryWriter.write(any())).thenAnswer(call -> {
+            writing.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return Optional.of(new DiaryOutput("완료 일기", null));
+        });
+        when(diaryChatAssistant.turn(any(), anyString())).thenReturn(Optional.of(
+                new DiaryTurn(null, List.of(), null, false, null, null, "risk", List.of(),
+                        false, false, false, false, false)));
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var stop = workers.submit(() -> mockMvc.perform(message(user, id, "{\"content\":\"이제 그만할래\"}")));
+            try {
+                assertThat(writing.await(10, TimeUnit.SECONDS)).isTrue();
+                var queued = new AtomicReference<Thread>();
+                var other = workers.submit(() -> {
+                    queued.set(Thread.currentThread());
+                    return mockMvc.perform(message(user, id, "{\"content\":\"늦게 도착한 이야기\"}"));
+                });
+                awaitLock(queued);
+                release.countDown();
+                stop.get(10, TimeUnit.SECONDS).andExpect(status().isOk());
+                other.get(10, TimeUnit.SECONDS).andExpect(status().isOk())
+                        .andExpect(jsonPath("$.phase").value("safety_hold"));
+            } finally {
+                release.countDown();
+            }
+        }
+        verify(diaryChatAssistant).turn(any(), anyString());
+        verify(diaryWriter).write(any());
+        verify(launcher).launch(any());
+        assertThat(retrospectRepository.findById(id).orElseThrow().getStatus()).isEqualTo(RetrospectStatus.COMPLETED);
+        assertThat(safetyEvents(id)).containsExactly("RISK");
+    }
+
+    private static void awaitLock(AtomicReference<Thread> queued) {
+        await().atMost(4, TimeUnit.SECONDS).until(() -> queued.get() != null
+                && queued.get().getState() == Thread.State.WAITING
+                && java.util.Arrays.stream(queued.get().getStackTrace()).anyMatch(frame ->
+                        frame.getClassName().equals(java.util.concurrent.locks.ReentrantLock.class.getName())
+                                && frame.getMethodName().equals("lockInterruptibly")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void queuedInputCannotResumeNewSafetyHoldOrAnswerDifferentQuestion(boolean hold) throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long id = startSession(user);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(diaryChatAssistant.turn(any(), anyString())).thenAnswer(call -> {
+            entered.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return Optional.of(new DiaryTurn(null, List.of(), null, false, null, null,
+                    hold ? "risk" : "none", List.of(), false, false, false, false, false));
+        });
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(() -> mockMvc.perform(message(user, id, "{\"content\":\"먼저 보낸 이야기\"}")));
+            var queued = new AtomicReference<Thread>();
+            var input = hold ? "{\"content\":\"아직 안내를 보기 전입니다\"}" : "{\"optionIds\":[\"1\"]}";
+            try {
+                assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+                var second = workers.submit(() -> {
+                    queued.set(Thread.currentThread());
+                    return mockMvc.perform(message(user, id, input));
+                });
+                awaitLock(queued);
+                release.countDown();
+                first.get(10, TimeUnit.SECONDS).andExpect(status().isOk());
+                second.get(10, TimeUnit.SECONDS).andExpect(status().isBadRequest())
+                        .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+            } finally {
+                release.countDown();
+            }
+        }
+        verify(diaryChatAssistant).turn(any(), anyString());
+        mockMvc.perform(get("/api/v1/retrospect/current").header(HttpHeaders.AUTHORIZATION, bearer(user)))
+                .andExpect(jsonPath("$.reply.phase").value(hold ? "safety_hold" : "diary_chat"));
+    }
+
+    @Test
+    void differentWriterCannotBeOverwrittenOrTriggerAnotherAiCall() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long id = startSession(user);
+        when(diaryChatAssistant.turn(any(), anyString())).thenAnswer(call -> {
+            if ("늦은 산책 이야기".equals(call.getArgument(1))) {
+                // 별도 요청이 먼저 저장한 상태를 재현한다.
+                mockMvc.perform(message(user, id, "{\"content\":\"먼저 저장된 운동 이야기\"}"))
+                        .andExpect(status().isOk());
+            }
+            return Optional.empty();
+        });
+        mockMvc.perform(message(user, id, "{\"content\":\"늦은 산책 이야기\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
+                .andExpect(jsonPath("$.message").value("잘못된 요청입니다."));
+        assertThat(retrospectRepository.findById(id).orElseThrow().getStateJson())
+                .contains("먼저 저장된 운동 이야기").doesNotContain("늦은 산책 이야기");
+        verify(diaryChatAssistant, times(2)).turn(any(), anyString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lateSafetyGuidanceSurvivesAnotherCommittedTurn(boolean completed) throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long id = startSession(user);
+        when(diaryChatAssistant.turn(any(), anyString())).thenAnswer(call -> {
+            if (!"늦게 도착한 이야기".equals(call.getArgument(1))) {
+                return Optional.empty();
+            }
+            String other = completed ? "이제 그만할래" : "먼저 저장된 운동 이야기";
+            mockMvc.perform(message(user, id, "{\"content\":\"" + other + "\"}"))
+                    .andExpect(status().isOk());
+            return Optional.of(new DiaryTurn(null, List.of(), null, false, null, null,
+                    "risk", List.of(), false, false, false, false, false));
+        });
+        mockMvc.perform(message(user, id, "{\"content\":\"늦게 도착한 이야기\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.phase").value("safety_hold"))
+                .andExpect(jsonPath("$.safetyLevel").value("risk"))
+                .andExpect(jsonPath("$.text").isNotEmpty());
+        assertThat(safetyEvents(id)).containsExactly("RISK");
+        Retrospect saved = retrospectRepository.findById(id).orElseThrow();
+        if (completed) {
+            assertThat(saved.getStatus()).isEqualTo(RetrospectStatus.COMPLETED);
+            assertThat(saved.getCompletedAt()).isNotNull();
+            assertThat(diaryRepository.findByRetrospectId(id)).isPresent();
+            verify(launcher).launch(any());
+        } else {
+            assertThat(saved.getStateJson()).contains("먼저 저장된 운동 이야기", "늦게 도착한 이야기");
+            mockMvc.perform(get("/api/v1/retrospect/current").header(HttpHeaders.AUTHORIZATION, bearer(user)))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.reply.phase").value("safety_hold"));
+        }
+    }
+
+    @Test
+    void ownerIsCheckedAgainAfterAi() throws Exception {
+        User owner = userRepository.saveAndFlush(User.create());
+        User other = userRepository.saveAndFlush(User.create());
+        long id = startSession(owner);
+        String before = retrospectRepository.findById(id).orElseThrow().getStateJson();
+        when(diaryChatAssistant.turn(any(), anyString())).thenAnswer(call -> {
+            jdbcTemplate.update("update retrospects set user_id=? where id=?", other.getId(), id);
+            return Optional.empty();
+        });
+        mockMvc.perform(message(owner, id, "{\"content\":\"오늘 산책을 다녀왔어요.\"}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("RETROSPECT_SESSION_NOT_FOUND"));
+        Retrospect saved = retrospectRepository.findById(id).orElseThrow();
+        assertThat(saved.getUserId()).isEqualTo(other.getId());
+        assertThat(saved.getStateJson()).isEqualTo(before);
+    }
+
+    @Test
+    void overlappingCompletionAndReplayProduceOneDiaryAndOnePendingLetter() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long id = startSession(user);
+        String stop = "{\"content\":\"이제 그만할래\"}";
+        var both = new CyclicBarrier(2);
+        when(diaryWriter.write(any())).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return Optional.of(new DiaryOutput("완료 일기", null));
+        });
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var requests = List.of(1, 2).stream().map(i -> workers.submit(() -> {
+                both.await(10, TimeUnit.SECONDS);
+                return mockMvc.perform(message(user, id, stop));
+            })).toList();
+            for (var request : requests) {
+                request.get(15, TimeUnit.SECONDS).andExpect(status().isOk())
+                        .andExpect(jsonPath("$.done").value(true));
+            }
+        }
+        Retrospect done = retrospectRepository.findById(id).orElseThrow();
+        assertThat(done.getStatus()).isEqualTo(RetrospectStatus.COMPLETED);
+        mockMvc.perform(message(user, id, stop)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.done").value(true)).andExpect(jsonPath("$.diary").doesNotExist());
+        assertThat(retrospectRepository.findById(id).orElseThrow().getCompletedAt()).isEqualTo(done.getCompletedAt());
+        verify(emotionExtractor).extract(any());
+        verify(diaryWriter).write(any());
+        verify(diaryListener).on(any());
+        verify(launcher).launch(any());
+        assertThat(diaryRepository.count()).isOne();
+        Long diaryId = diaryRepository.findByRetrospectId(id).orElseThrow().getId();
+        assertThat(jdbcTemplate.queryForList("select diary_id from letters where status='PENDING' and user_id=?",
+                Long.class, user.getId())).containsExactly(diaryId);
+    }
+
+    @Test
+    void pendingLetterFailureRollsBackCompletionAndRetrySucceeds() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long id = startSession(user);
+        String stop = "{\"content\":\"이제 그만할래\"}";
+        String before = retrospectRepository.findById(id).orElseThrow().getStateJson();
+        jdbcTemplate.execute("alter table letters add constraint test_reject_pending check (status <> 'PENDING')");
+        try {
+            assertThatThrownBy(() -> mockMvc.perform(message(user, id, stop)))
+                    .hasStackTraceContaining("test_reject_pending");
+        } finally {
+            jdbcTemplate.execute("alter table letters drop constraint test_reject_pending");
+        }
+        Retrospect unchanged = retrospectRepository.findById(id).orElseThrow();
+        assertThat(unchanged.getStateJson()).isEqualTo(before);
+        assertThat(unchanged.getStatus()).isEqualTo(RetrospectStatus.IN_PROGRESS);
+        assertThat(unchanged.getLastUserTurnAt()).isNull();
+        assertThat(unchanged.getCompletedAt()).isNull();
+        assertThat(diaryRepository.count()).isZero();
+        assertThat(jdbcTemplate.queryForObject("select count(*) from letters", Long.class)).isZero();
+        verify(launcher, never()).launch(any());
+        mockMvc.perform(message(user, id, stop)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.diary.diaryId").isNumber());
+        verify(launcher).launch(any());
+        assertThat(diaryRepository.count()).isOne();
+        assertThat(jdbcTemplate.queryForObject("select count(*) from letters", Long.class)).isOne();
     }
 
     private List<String> safetyEvents(long retrospectId) {
