@@ -155,7 +155,11 @@ public class Letter extends BaseTimeEntity {
 
     /** 받은 날과 그다음 날 — 홈 아이콘에 점을 달 기간이다. */
     public boolean isNewOn(LocalDate today) {
-        return isOpenableOn(today) && !letterDate.isBefore(today.minusDays(2));
+        return isNewOn(letterDate, today);
+    }
+
+    public static boolean isNewOn(LocalDate letterDate, LocalDate today) {
+        return letterDate.isBefore(today) && !letterDate.isBefore(today.minusDays(2));
     }
 
     public Long getId() {

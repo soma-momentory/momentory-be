@@ -675,6 +675,22 @@ class LetterIntegrationTest {
     }
 
     @Test
+    void unchangedDiaryDoesNotMarkUnopenedLetterStale() {
+        User user = userRepository.saveAndFlush(User.create());
+        Diary diary = diaryOf(user, false);
+        Letter letter = letterRepository.saveAndFlush(Letter.pending(user.getId(), diary.getId(), yesterday()));
+        transaction.executeWithoutResult(tx -> {
+            diaryService.updateOriginalByRetrospect(user.getId(), diary.getRetrospectId(), diary.getOriginal());
+            assertThat(jdbc.queryForObject("select stale from letters where id = ?", Boolean.class, letter.getId()))
+                    .isFalse();
+            diaryService.updateOriginal(user.getId(), diary.getId(), diary.getOriginal(), null);
+            assertThat(jdbc.queryForObject("select stale from letters where id = ?", Boolean.class, letter.getId()))
+                    .isFalse();
+            tx.setRollbackOnly();
+        });
+    }
+
+    @Test
     void editingDiaryRegeneratesUnopenedLetterButNotOpenedOne() {
         when(writer.writeBody(any())).thenReturn(Optional.of(new Body("", "고친 뒤 관점", "질문")));
         User user = userRepository.saveAndFlush(User.create());
@@ -732,13 +748,19 @@ class LetterIntegrationTest {
         Letter old = letterRepository.save(Letter.pending(user.getId(), diaryOf(user, false).getId(),
                 DayBoundary.today().minusDays(3)));
 
+        User other = userRepository.saveAndFlush(User.create());
+        letterRepository.save(Letter.pending(other.getId(), diaryOf(other, false).getId(), yesterday()));
+        old.markOpened(java.time.Instant.parse("2026-10-10T05:00:00Z"));
+        letterRepository.saveAndFlush(old);
+
         mockMvc.perform(authed(get("/api/v1/letters"), user))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.letters.length()").value(2))
                 .andExpect(jsonPath("$.letters[0].id").value(yesterday.getId()))
                 .andExpect(jsonPath("$.letters[0].isNew").value(true))
                 .andExpect(jsonPath("$.letters[1].id").value(old.getId()))
-                .andExpect(jsonPath("$.letters[1].isNew").value(false));
+                .andExpect(jsonPath("$.letters[1].isNew").value(false))
+                .andExpect(jsonPath("$.letters[1].openedAt").value(old.getOpenedAt().toString()));
         // 목록은 편지를 만들지 않는다.
         verifyNoInteractions(writer);
 

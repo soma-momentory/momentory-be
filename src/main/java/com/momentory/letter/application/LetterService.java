@@ -81,7 +81,8 @@ public class LetterService {
     public List<LetterView.Summary> list(Long userId) {
         LocalDate today = DayBoundary.today();
         return letterRepository.findByUserIdAndLetterDateLessThanOrderByLetterDateDesc(userId, today).stream()
-                .map(l -> new LetterView.Summary(l.getId(), l.getLetterDate(), l.isNewOn(today), l.getOpenedAt()))
+                .map(l -> new LetterView.Summary(l.id(), l.letterDate(),
+                        Letter.isNewOn(l.letterDate(), today), l.openedAt()))
                 .toList();
     }
 
