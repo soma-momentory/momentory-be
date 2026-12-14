@@ -574,6 +574,28 @@ class DiaryApiIntegrationTest {
     }
 
     @Test
+    void emotionsCanBeEditedOnADiaryWithoutPrimaryEmotion() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        org.mockito.Mockito.when(emotionExtractor.extract(org.mockito.ArgumentMatchers.any())).thenReturn(
+                new com.momentory.retrospect.domain.assistant.EmotionExtraction(java.util.List.of(
+                        new com.momentory.retrospect.domain.ExtractedEvent(1, "산책", "산책했다", java.util.List.of(1))), java.util.List.of(), null));
+        mockMvc.perform(post("/api/v1/diaries").header(HttpHeaders.AUTHORIZATION, bearer(user))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"original\":\"산책했다.\"}"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.primaryEmotion").doesNotExist());
+        long id = diaryRepository.findByUserIdOrderByCreatedAtDesc(user.getId()).getFirst().getId();
+
+        String none = "{\"events\":[{\"eventId\":1,\"emotions\":[]}],\"unlinkedEmotions\":[]}";
+        putEmotions(user, id, none).andExpect(status().isOk()).andExpect(jsonPath("$.primaryEmotion").doesNotExist());
+        putEmotions(user, id, "{\"events\":[{\"eventId\":1,\"emotions\":[\"calm\"]}],\"unlinkedEmotions\":[]}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.primaryEmotion").value("calm"));
+        var saved = diaryRepository.findById(id).orElseThrow();
+        org.assertj.core.api.Assertions.assertThat(saved.getPrimaryEmotion()).isEqualTo(Emotion.CALM);
+        org.assertj.core.api.Assertions.assertThat(saved.getEmotions()).isEqualTo("calm");
+        putEmotions(user, id, none).andExpect(status().isOk()).andExpect(jsonPath("$.primaryEmotion").doesNotExist());
+        org.junit.jupiter.api.Assertions.assertNull(diaryRepository.findById(id).orElseThrow().getPrimaryEmotion());
+    }
+
+    @Test
     void eventEmotionsRequireEvidenceInTheWrittenBody() throws Exception {
         User user = userRepository.saveAndFlush(User.create());
         org.mockito.Mockito.when(emotionExtractor.extract(org.mockito.ArgumentMatchers.any())).thenReturn(

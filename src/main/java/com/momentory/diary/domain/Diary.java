@@ -75,7 +75,8 @@ public class Diary extends BaseTimeEntity {
         if (originalEmotionSelectionJson == null) originalEmotionSelectionJson = Objects.requireNonNull(originalJson);
         emotionSelectionJson = Objects.requireNonNull(selectedJson);
         var all = selected.allEmotions();
-        if (!all.contains(primaryEmotion)) primaryEmotion = all.isEmpty() ? null : all.getFirst();
+        // 불변 목록은 contains(null)에서 NPE를 던진다. 대표 감정이 없는 일기도 감정을 고칠 수 있어야 한다.
+        if (primaryEmotion == null || !all.contains(primaryEmotion)) primaryEmotion = all.isEmpty() ? null : all.getFirst();
         emotions = all.isEmpty() ? null : String.join(",", all.stream().map(Emotion::key).toList());
         emotionClassificationChanged = retrospectId != null && selected.removesFrom(original);
     }
