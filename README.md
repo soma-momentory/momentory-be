@@ -30,11 +30,11 @@
 
 | 기능 | 앱에서 하는 일 | 코드 |
 | --- | --- | --- |
-| 바바와 회고 | 오늘 있었던 일을 이야기하면 바바가 답에 맞춰 다음 질문을 건넵니다. 캘린더를 연동하면 일정도 참고하고, 앱을 닫았다 돌아와도 대화가 이어집니다. | [`retrospect`](src/main/java/com/momentory/retrospect) |
-| 일기와 보관함 | 대화로 만든 초안을 고치거나 처음부터 직접 씁니다. 지난 일기와 그날의 감정을 보관함에서 다시 보고 수정합니다. | [`diary`](src/main/java/com/momentory/diary) |
+| 바바와&nbsp;회고 | 오늘 있었던 일을 이야기하면 바바가 답에 맞춰 다음 질문을 건넵니다. 캘린더를 연동하면 일정도 참고하고, 앱을 닫았다 돌아와도 대화가 이어집니다. | [`retrospect`](src/main/java/com/momentory/retrospect) |
+| 일기와&nbsp;보관함 | 대화로 만든 초안을 고치거나 처음부터 직접 씁니다. 지난 일기와 그날의 감정을 보관함에서 다시 보고 수정합니다. | [`diary`](src/main/java/com/momentory/diary) |
 | 쉼터 | 일기에 남긴 감정에 맞춰 쉬는 방법을 추천받습니다. 걱정을 적어 맡겨 두거나 간직하고 싶은 순간을 남깁니다. | [`restrecord`](src/main/java/com/momentory/restrecord), [`worry`](src/main/java/com/momentory/worry), [`treasure`](src/main/java/com/momentory/treasure) |
-| 다음 날 편지 | 아침에 어제 쓴 일기에 바바가 쓴 답장을 읽습니다. | [`letter`](src/main/java/com/momentory/letter) |
-| 주간 리포트 | 한 주의 기록과 감정 변화를 돌아봅니다. | [`report`](src/main/java/com/momentory/report) |
+| 다음&nbsp;날&nbsp;편지 | 아침에 어제 쓴 일기에 바바가 쓴 답장을 읽습니다. | [`letter`](src/main/java/com/momentory/letter) |
+| 주간&nbsp;리포트 | 한 주의 기록과 감정 변화를 돌아봅니다. | [`report`](src/main/java/com/momentory/report) |
 
 ## 문제 해결 사례
 
