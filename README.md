@@ -39,27 +39,57 @@
 
 오늘 있었던 일을 이야기하면 바바가 답에 맞춰 다음 질문을 건넵니다. 캘린더를 연동하면 그날의 일정도 참고하고, 앱을 닫았다 돌아와도 대화가 이어집니다.
 
+![바바와 회고 화면. 오늘 일정을 고르고 바바의 질문에 답하면서 감정과 바람을 차례로 고릅니다.](docs/images/feature-retrospect.jpg)
+
 코드: [`retrospect`](src/main/java/com/momentory/retrospect), [`schedule`](src/main/java/com/momentory/schedule)
 
 ### 일기와 보관함
 
 대화로 만든 초안을 고치거나 처음부터 직접 씁니다. 지난 일기와 그날의 감정은 보관함에서 다시 보고 수정합니다.
 
+<p>
+  <img src="docs/images/feature-diary.jpg" width="39.5%" alt="일기 화면. 대화로 정리된 일기와 직접 쓰는 일기입니다.">
+  <img src="docs/images/feature-archive.jpg" width="59.5%" alt="보관함 화면. 달력과 목록, 감정 필터, 일기 상세입니다.">
+</p>
+
 코드: [`diary`](src/main/java/com/momentory/diary)
 
 ### 쉼터
 
-일기에 남긴 감정에 맞춰 쉬는 방법을 추천받습니다. 걱정을 적어 맡겨 두거나 간직하고 싶은 순간을 남깁니다.
+일기에 남긴 감정에 맞춰 쉬는 방법을 추천받습니다. 명상이나 감각연못처럼 짧게 쉬는 활동과, 걱정을 맡기거나 간직하고 싶은 순간을 남기는 활동이 있습니다.
 
-![쉼터 화면. 파도 명상, 감각연못, 걱정상자, 몸에 힘 빼기 활동이 있습니다.](docs/images/momentory-rest.jpg)
+<p>
+  <img src="docs/images/feature-rest-recommend.jpg" width="49.5%" alt="감정에 맞춘 쉼 추천 시트와 쉼터 목록입니다.">
+  <img src="docs/images/feature-rest-records.jpg" width="49.5%" alt="오늘의 보물함, 주간 행복, 소원 연꽃 화면입니다.">
+</p>
 
-코드: [`restrecord`](src/main/java/com/momentory/restrecord), [`worry`](src/main/java/com/momentory/worry), [`treasure`](src/main/java/com/momentory/treasure)
+![쉼터 활동 화면. 3분 명상, 감각연못, 걱정상자, 몸에 힘 빼기입니다.](docs/images/feature-rest-activities.jpg)
 
-### 다음 날 편지와 주간 리포트
+코드: [`restrecord`](src/main/java/com/momentory/restrecord), [`worry`](src/main/java/com/momentory/worry), [`treasure`](src/main/java/com/momentory/treasure), [`weeklyhappiness`](src/main/java/com/momentory/weeklyhappiness), [`wish`](src/main/java/com/momentory/wish)
 
-아침에는 어제 쓴 일기에 바바가 쓴 답장을 읽고, 주간 리포트에서는 한 주의 기록과 감정 변화를 돌아봅니다.
+### 다음 날 편지
 
-코드: [`letter`](src/main/java/com/momentory/letter), [`report`](src/main/java/com/momentory/report)
+아침에 어제 쓴 일기에 바바가 쓴 답장을 읽습니다.
+
+<img src="docs/images/feature-letter.jpg" width="39.5%" alt="편지함과 다음 날 편지 화면입니다.">
+
+코드: [`letter`](src/main/java/com/momentory/letter)
+
+### 주간 리포트
+
+한 주의 기록과 감정 변화, 괜찮았던 순간, 해낸 일을 공책처럼 넘기며 돌아봅니다.
+
+![주간 리포트 화면. 표지, 바바가 본 한 주, 내가 남겼던 말, 감정과 있었던 일, 괜찮았던 순간, 해낸 일입니다.](docs/images/feature-report.jpg)
+
+코드: [`report`](src/main/java/com/momentory/report)
+
+### 바바 꾸미기
+
+출석과 기록으로 모은 귤로 바바의 모자와 옷을 고릅니다. 꾸민 바바는 홈 화면에 나옵니다.
+
+<img src="docs/images/feature-wardrobe.jpg" width="59.5%" alt="바바 꾸미기 화면. 첫 선물로 받은 귤, 모자와 옷 착용, 꾸민 바바가 나오는 홈입니다.">
+
+코드: [`wardrobe`](src/main/java/com/momentory/wardrobe)
 
 ## 문제 해결 경험
 
