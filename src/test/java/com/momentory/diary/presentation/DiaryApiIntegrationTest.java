@@ -855,16 +855,69 @@ class DiaryApiIntegrationTest {
         org.assertj.core.api.Assertions.assertThat(baseline.unlinkedEmotions()).containsExactly(Emotion.SAD);
     }
 
+    @Test
+    @DisplayName("회고 상태의 사건 번호가 0이거나 겹쳐도 세 조회가 200이고, 쓸 수 있는 사건은 그대로 보인다")
+    void malformedRetrospectEventIdsDoNotBreakDiaryReads() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long normal = seedDiaryWithEvents(user);
+        // 번호 0인 사건: 버리고, 그 사건에 묶인 감정은 사건 없는 감정으로 돌린다.
+        long zero = seedDiaryWithEvents(user, java.util.List.of(
+                new com.momentory.retrospect.domain.ExtractedEvent(0, "출근", "아침에 출근했다", java.util.List.of(1)),
+                new com.momentory.retrospect.domain.ExtractedEvent(2, "산책", "공원을 걸었다", java.util.List.of(2))));
+        // 겹친 번호: 앞의 사건만 남긴다.
+        long duplicated = seedDiaryWithEvents(user, java.util.List.of(
+                new com.momentory.retrospect.domain.ExtractedEvent(1, "친구와 만남", "친구와 저녁을 먹었다", java.util.List.of(1)),
+                new com.momentory.retrospect.domain.ExtractedEvent(1, "산책", "공원을 걸었다", java.util.List.of(2))));
+
+        mockMvc.perform(get("/api/v1/diaries/all").header(HttpHeaders.AUTHORIZATION, bearer(user)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.diaries.length()").value(3));
+        var now = java.time.ZonedDateTime.now(java.time.ZoneId.of("Asia/Seoul")).minusHours(4);
+        mockMvc.perform(get("/api/v1/diaries").header(HttpHeaders.AUTHORIZATION, bearer(user))
+                        .param("year", String.valueOf(now.getYear())).param("month", String.valueOf(now.getMonthValue())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.diaries.length()").value(3));
+        mockMvc.perform(get("/api/v1/diaries/" + zero).header(HttpHeaders.AUTHORIZATION, bearer(user)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.events.length()").value(1))
+                .andExpect(jsonPath("$.events[0].eventId").value(2))
+                .andExpect(jsonPath("$.events[0].label").value("산책"))
+                .andExpect(jsonPath("$.events[0].emotions[0]").value("joy"))
+                .andExpect(jsonPath("$.unlinkedEmotions.length()").value(2))
+                .andExpect(jsonPath("$.unlinkedEmotions[0]").value("sad"))
+                .andExpect(jsonPath("$.unlinkedEmotions[1]").value("joy"));
+        mockMvc.perform(get("/api/v1/diaries/" + duplicated).header(HttpHeaders.AUTHORIZATION, bearer(user)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.events.length()").value(1))
+                .andExpect(jsonPath("$.events[0].eventId").value(1))
+                .andExpect(jsonPath("$.events[0].label").value("친구와 만남"))
+                .andExpect(jsonPath("$.events[0].emotions[0]").value("joy"))
+                .andExpect(jsonPath("$.unlinkedEmotions[0]").value("sad"));
+        // 정상 일기는 이웃한 어긋난 일기와 상관없이 원래 응답 그대로다.
+        mockMvc.perform(get("/api/v1/diaries/" + normal).header(HttpHeaders.AUTHORIZATION, bearer(user)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.events.length()").value(2))
+                .andExpect(jsonPath("$.events[0].eventId").value(1))
+                .andExpect(jsonPath("$.events[1].eventId").value(2))
+                .andExpect(jsonPath("$.unlinkedEmotions.length()").value(1));
+        // 보이는 사건 번호로 감정을 고칠 수도 있어야 한다.
+        putEmotions(user, zero, "{\"events\":[{\"eventId\":2,\"emotions\":[\"calm\"]}],\"unlinkedEmotions\":[\"sad\",\"joy\"]}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.events[0].emotions[0]").value("calm"));
+    }
+
     private org.springframework.test.web.servlet.ResultActions putEmotions(User user, long id, String json) throws Exception {
         return mockMvc.perform(put("/api/v1/diaries/" + id + "/emotions")
                 .header(HttpHeaders.AUTHORIZATION, bearer(user)).contentType(MediaType.APPLICATION_JSON).content(json));
     }
 
     private long seedDiaryWithEvents(User user) {
-        var state = new com.momentory.retrospect.domain.RetrospectState("emotion-test");
-        state.events(java.util.List.of(
+        return seedDiaryWithEvents(user, java.util.List.of(
                 new com.momentory.retrospect.domain.ExtractedEvent(1, "친구와 만남", "친구와 저녁을 먹었다", java.util.List.of(1)),
                 new com.momentory.retrospect.domain.ExtractedEvent(2, "산책", "공원을 걸었다", java.util.List.of(2))));
+    }
+
+    /** 감정 1은 사건 1, 감정 2는 사건 2에 묶이고 감정 3은 사건이 없다. */
+    private long seedDiaryWithEvents(User user, java.util.List<com.momentory.retrospect.domain.ExtractedEvent> events) {
+        var state = new com.momentory.retrospect.domain.RetrospectState("emotion-test");
+        state.events(events);
         state.emotions(java.util.List.of(
                 new com.momentory.retrospect.domain.ExtractedEmotion(1, "좋았다", Emotion.JOY, null, null, "좋았다", java.util.List.of(1)),
                 new com.momentory.retrospect.domain.ExtractedEmotion(2, "즐거웠다", Emotion.JOY, null, null, "즐거웠다", java.util.List.of(2)),

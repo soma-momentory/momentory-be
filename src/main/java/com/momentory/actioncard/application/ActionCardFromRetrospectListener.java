@@ -85,7 +85,7 @@ public class ActionCardFromRetrospectListener {
         try {
             actionCardEmbedder.embedAndStore(cardId, situation);
         } catch (Exception e) {
-            log.warn("행동 카드 임베딩 저장 실패(카드는 유지됨) cardId={}: {}", cardId, e.toString());
+            log.warn("행동 카드 임베딩 저장 실패(카드는 유지됨) cardId={} error={}", cardId, e.getClass().getSimpleName());
         }
     }
 }
