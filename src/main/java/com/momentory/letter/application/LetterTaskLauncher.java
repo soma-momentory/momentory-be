@@ -63,7 +63,7 @@ public class LetterTaskLauncher {
                 try {
                     task.run();
                 } catch (RuntimeException e) {
-                    log.warn("편지 생성 작업 실패(열 때 보충이 이어받음): {}", e.toString());
+                    log.warn("편지 생성 작업 실패(열 때 보충이 이어받음): {}", e.getClass().getSimpleName());
                 }
             });
         } catch (TaskRejectedException e) {
