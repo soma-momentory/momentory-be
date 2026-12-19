@@ -59,6 +59,22 @@ public interface LetterRepository extends JpaRepository<Letter, Long>, UnopenedL
             """)
     int claim(@Param("id") Long id, @Param("now") Instant now, @Param("stuckBefore") Instant stuckBefore);
 
+    /**
+     * 시작 복구 대상 — 최근 편지 가운데 만들기를 마치지 못한 채(PENDING, GENERATING, FAILED) {@code before} 뒤로 손대지
+     * 않은 행을, 시도 횟수가 상한 아래인 것만 오래된 것부터 고른다.
+     */
+    @Query(value = """
+            select diary_id from letters
+             where status in ('PENDING', 'GENERATING', 'FAILED')
+               and updated_at < :before
+               and letter_date >= :since
+               and attempt_count < :maxAttempts
+             order by updated_at
+             limit :limit
+            """, nativeQuery = true)
+    List<Long> findUnfinishedDiaryIds(@Param("before") Instant before, @Param("since") LocalDate since,
+            @Param("maxAttempts") int maxAttempts, @Param("limit") int limit);
+
     /** 일기를 고쳤다 — 이미 열어 본 편지는 다시 만들지 않는다. */
     @Override
     @Modifying
