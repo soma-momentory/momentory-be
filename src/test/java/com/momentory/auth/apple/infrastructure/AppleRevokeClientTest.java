@@ -7,6 +7,9 @@ import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 import java.io.IOException;
 import java.security.KeyPairGenerator;
@@ -21,15 +24,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * 연결 해제 시험 — <b>무엇을 보내고, 실패를 어떻게 다루는가.</b>
  *
- * <p>주제는 둘이다:
+ * <p>주제는 셋이다:
  *
  * <ol>
  *   <li><b>실패하면 던진다</b> — 카카오 unlink 와 같은 규약이다. 연결을 못 끊었는데
  *       계정만 지우면 되돌릴 수 없다</li>
  *   <li><b>설정이 없으면 지나간다</b> — 계정 삭제 자체도 심사 규정이 요구하는 기능이라,
  *       {@code .p8} 이 없다고 탈퇴를 통째로 막는 쪽이 더 나쁘다</li>
+ *   <li><b>끊을 것이 이미 없으면 지나간다</b> — 보관한 토큰이 무효({@code invalid_grant})면
+ *       다시 눌러도 결과가 같아 사용자가 탈퇴할 길이 없어진다</li>
  * </ol>
  */
+@ExtendWith(OutputCaptureExtension.class)
 class AppleRevokeClientTest {
 
     private static final String CLIENT_ID = "kr.momentory.app";
@@ -94,14 +100,48 @@ class AppleRevokeClientTest {
     }
 
     @Test
-    void doesNotRevokeWhenStoredRefreshTokenIsInvalid() {
+    void skipsRevokeWhenStoredRefreshTokenIsAlreadyInvalid(CapturedOutput output) {
+        // 사용자가 iPhone 설정에서 먼저 연결을 끊으면 보관한 토큰이 무효가 된다. 끊을 대상이
+        // 이미 없으므로 탈퇴를 막지 않는다. 카카오의 "이미 끊김"(-101)과 같은 자리다.
         server.enqueue(jsonResponse(400, """
-                {"error":"invalid_grant"}
+                {"error":"invalid_grant","error_description":"do-not-log-this-description"}
+                """));
+
+        assertThatCode(() -> client(pem).revoke(REFRESH_TOKEN)).doesNotThrowAnyException();
+
+        assertThat(server.getRequestCount()).isEqualTo(1);
+        assertThat(output).contains("reason=refresh_token_already_invalid");
+        assertThat(output).doesNotContain(REFRESH_TOKEN);
+        assertThat(output).doesNotContain("do-not-log-this-description");
+    }
+
+    @Test
+    void stillThrowsWhenValidationIsRejectedForAnotherReason() {
+        // invalid_client 는 우리 설정 문제다. 연결이 살아 있을 수 있으므로 계속 막는다
+        server.enqueue(jsonResponse(400, """
+                {"error":"invalid_client"}
                 """));
 
         assertError(AppleApiErrorCode.UNEXPECTED_APPLE_RESPONSE, () -> client(pem).revoke(REFRESH_TOKEN));
 
         assertThat(server.getRequestCount()).isEqualTo(1);
+    }
+
+    @Test
+    void stillThrowsWhenValidationRejectionHasNoErrorCode() {
+        server.enqueue(new MockResponse().setResponseCode(400));
+
+        assertError(AppleApiErrorCode.UNEXPECTED_APPLE_RESPONSE, () -> client(pem).revoke(REFRESH_TOKEN));
+    }
+
+    @Test
+    void stillThrowsWhenServerErrorBodyMentionsInvalidGrant() {
+        // 400 일 때만 "이미 무효"로 읽는다. 5xx 본문은 믿지 않는다
+        server.enqueue(jsonResponse(503, """
+                {"error":"invalid_grant"}
+                """));
+
+        assertError(AppleApiErrorCode.APPLE_API_SERVER_ERROR, () -> client(pem).revoke(REFRESH_TOKEN));
     }
 
     @Test
