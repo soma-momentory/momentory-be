@@ -133,6 +133,11 @@ public class RetrospectState {
     private final transient List<TurnJudgmentLog> judgmentLogs = new ArrayList<>();
     /** 이번 요청에서 회고가 끝났다면 어떻게 끝났는가 — 저장하지 않는다. 애플리케이션 서비스가 세션 행에 옮긴다. */
     private transient RetrospectEndReason endReason;
+    /**
+     * 이번 요청이 AI 를 기다릴 수 있는 남은 시간 — 저장하지 않는다. 애플리케이션 서비스가 요청을 받은 때 넣는다.
+     * 없으면(null) AI 어댑터는 마감 없이 설정된 읽기 한도까지 기다린다.
+     */
+    private transient TurnBudget turnBudget;
 
     public RetrospectState(String id) {
         this.id = id;
@@ -653,6 +658,15 @@ public class RetrospectState {
 
     public void priorCardFinder(PriorActionCardFinder finder) {
         this.priorCardFinder = finder == null ? PriorActionCardFinder.NONE : finder;
+    }
+
+    public void turnBudget(TurnBudget budget) {
+        this.turnBudget = budget;
+    }
+
+    /** 이번 요청의 시간 예산. 넣지 않았으면 null. */
+    public TurnBudget turnBudget() {
+        return turnBudget;
     }
 
     public void enableTurnJudging() {

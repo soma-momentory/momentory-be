@@ -78,6 +78,30 @@ class GeminiEmotionExtractorTest {
     }
 
     @Test
+    @DisplayName("회고의 마지막 턴에서는 뒤에 남은 일기 쓰기 몫을 남기고 턴 예산 안에서 부른다")
+    void usesTheTurnBudgetAndLeavesAShareForTheDiaryWriter() {
+        RetrospectState state = state();
+        var budget = com.momentory.retrospect.domain.TurnBudget.startingNow(java.time.Duration.ofSeconds(38));
+        state.turnBudget(budget);
+        when(llm.generateWithin(eq(budget), eq(2), any(), eq(GeminiExtraction.class)))
+                .thenReturn(Optional.of(new GeminiExtraction(
+                        List.of(new GeminiEvent(1, "발표", "발표에서 말이 막힘", List.of(1))), List.of(), null)));
+
+        assertThat(extractor.extract(state).events()).hasSize(1);
+        org.mockito.Mockito.verify(llm, org.mockito.Mockito.never()).generate(any(), any());
+    }
+
+    @Test
+    @DisplayName("추출 실패는 뽑을 것이 없던 빈 결과와 구분된다")
+    void aFailedExtractionIsToldApartFromAnEmptyOne() {
+        when(llm.generate(any(), eq(GeminiExtraction.class))).thenReturn(Optional.empty());
+        assertThat(extractor.extract(state()).failed()).isTrue();
+
+        respond(new GeminiExtraction(List.of(), List.of(), null));
+        assertThat(extractor.extract(state()).failed()).isFalse();
+    }
+
+    @Test
     @DisplayName("사건·감정을 도메인 타입으로 매핑한다")
     void mapsToDomainTypes() {
         respond(new GeminiExtraction(

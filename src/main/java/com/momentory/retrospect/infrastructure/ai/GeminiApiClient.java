@@ -21,6 +21,7 @@ import org.springframework.web.client.RestClientResponseException;
 
 import com.momentory.retrospect.application.metering.CallLog;
 import com.momentory.retrospect.application.metering.LlmCallRecorded;
+import com.momentory.retrospect.domain.TurnBudget;
 import com.momentory.retrospect.domain.safety.PromptLeakGuard;
 
 import io.micrometer.core.instrument.MeterRegistry;
@@ -47,6 +48,9 @@ public class GeminiApiClient {
     private static final Logger log = LoggerFactory.getLogger(GeminiApiClient.class);
     private static final String GENERATE_PATH = "/v1beta/models/{model}:generateContent";
     static final String CALLS_METRIC = "llm.calls";
+    /** 이보다 짧은 한도로는 불러도 답을 받기 어렵다(평소 응답의 절반이 1.3~1.4초 걸린다). */
+    static final Duration MIN_READ_TIMEOUT = Duration.ofSeconds(1);
+    static final Duration RETRY_PAUSE = Duration.ofSeconds(1);
 
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
@@ -107,7 +111,9 @@ public class GeminiApiClient {
         EMPTY,
         /** 응답을 읽거나 구조화 출력을 객체로 바꾸지 못했다. */
         PARSE,
-        ERROR;
+        ERROR,
+        /** 턴 마감까지 남은 시간이 없어 부르지 않았다. */
+        NO_BUDGET;
 
         public String tag() {
             return name().toLowerCase(Locale.ROOT);
@@ -160,9 +166,60 @@ public class GeminiApiClient {
      */
     public <T> Attempt<T> attempt(LlmRequest request, Class<T> type, Map<String, Object> schema) {
         Attempt<T> attempt = call(request, type, schema);
-        // 꼬리표는 역할과 결과뿐이다. 세션 · 사용자 · 오류 메시지는 넣지 않는다.
-        meters.counter(CALLS_METRIC, "role", request.role().key(), "outcome", attempt.outcome().tag()).increment();
+        count(request, attempt.outcome());
         return attempt;
+    }
+
+    /** 꼬리표는 역할과 결과뿐이다. 세션 · 사용자 · 오류 메시지는 넣지 않는다. */
+    private void count(LlmRequest request, Outcome outcome) {
+        meters.counter(CALLS_METRIC, "role", request.role().key(), "outcome", outcome.tag()).increment();
+    }
+
+    /**
+     * 턴 마감 안에서만 기다리는 {@link #generate}. 읽기 한도를 호출마다 고정하지 않고 그때 남은 시간에서 정한다
+     * ({@link #readLimit}). 몫이 바닥나면 부르지 않고 빈 결과를 준다 — 호출자는 실패와 같은 대체 경로로 간다.
+     *
+     * <p>429 · 5xx 면 잠깐 쉬고 남은 몫 안에서 한 번 더 부른다. 시간 초과는 다시 부르지 않는다. 이미 제 몫을
+     * 다 썼고, 또 기다리면 뒤 호출의 몫을 깎는다.
+     */
+    public <T> Optional<T> generateWithin(TurnBudget budget, int requiredCallsLeft, LlmRequest request,
+            Class<T> type) {
+        Map<String, Object> schema = GeminiResponseSchemas.forType(type);
+        Attempt<T> first = attemptWithin(budget, requiredCallsLeft, request, type, schema);
+        boolean overloaded = first.outcome() == Outcome.HTTP_429 || first.outcome() == Outcome.HTTP_5XX;
+        if (!overloaded || readLimit(budget, requiredCallsLeft).minus(RETRY_PAUSE).compareTo(MIN_READ_TIMEOUT) < 0) {
+            return first.value();
+        }
+        try {
+            Thread.sleep(RETRY_PAUSE);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return Optional.empty();
+        }
+        return attemptWithin(budget, requiredCallsLeft, request, type, schema).value();
+    }
+
+    private <T> Attempt<T> attemptWithin(TurnBudget budget, int requiredCallsLeft, LlmRequest request,
+            Class<T> type, Map<String, Object> schema) {
+        Duration limit = readLimit(budget, requiredCallsLeft);
+        if (limit.compareTo(MIN_READ_TIMEOUT) < 0) {
+            log.warn("턴 마감까지 남은 시간이 없어 Gemini 를 부르지 않음 role={} session={}",
+                    request.role().key(), request.sessionId());
+            count(request, Outcome.NO_BUDGET);
+            return Attempt.failed(Outcome.NO_BUDGET);
+        }
+        // ponytail: 호출마다 HttpClient 를 새로 만든다(withReadTimeout). 마지막 턴에 두세 번이라 그대로 둔다.
+        // 매 턴 부르는 호출에 쓰게 되면 요청 단위 한도로 바꾼다.
+        return withReadTimeout(limit).attempt(request, type, schema);
+    }
+
+    /**
+     * 이번 호출의 읽기 한도 — 설정된 읽기 한도와, 남은 시간을 남은 필수 호출 수로 나눈 몫 중 작은 값이다.
+     * 앞 호출이 빨리 끝난 날에는 넉넉히 기다리고, 느린 날에만 줄어든다.
+     */
+    Duration readLimit(TurnBudget budget, int requiredCallsLeft) {
+        Duration share = budget.share(requiredCallsLeft);
+        return share.compareTo(properties.readTimeout()) < 0 ? share : properties.readTimeout();
     }
 
     private <T> Attempt<T> call(LlmRequest request, Class<T> type, Map<String, Object> schema) {

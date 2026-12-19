@@ -19,6 +19,7 @@ import org.springframework.web.client.RestClient;
 import com.momentory.retrospect.application.metering.CallLog;
 import com.momentory.retrospect.application.metering.LlmCallRecorded;
 import com.momentory.retrospect.domain.RetrospectState;
+import com.momentory.retrospect.domain.TurnBudget;
 import com.momentory.retrospect.domain.assistant.DiaryOutput;
 import com.momentory.retrospect.infrastructure.ai.GeminiStructuredOutputs.GeminiNeeds;
 
@@ -260,6 +261,80 @@ class GeminiApiClientTest {
         GeminiApiClient.Attempt<DiaryOutput> blocked = client().attempt(request("q"), DiaryOutput.class, null);
         assertThat(blocked.value()).isEmpty();
         assertThat(blocked.retryable()).isFalse();
+    }
+
+    @Test
+    void emotionExtractionSurvivesOneRateLimitResponseOnTheFinalTurn() throws Exception {
+        var state = new RetrospectState("extract-retry");
+        state.addUserMessage("공원에서 천천히 걸었다.");
+        state.turnBudget(TurnBudget.startingNow(Duration.ofSeconds(38)));
+        server.enqueue(new MockResponse().setResponseCode(429));
+        server.enqueue(structured("{\"events\":[{\"id\":1,\"label\":\"산책\",\"summary\":\"공원을 걸었다\","
+                + "\"evidence\":[1]}],\"emotions\":[]}"));
+        var extractor = new GeminiEmotionExtractor(client(), new PromptFactory(2000, EmotionPromptVariant.ZERO_SHOT));
+
+        var extraction = extractor.extract(state);
+
+        assertThat(extraction.events()).extracting("summary").containsExactly("공원을 걸었다");
+        assertThat(extraction.failed()).isFalse();
+        assertThat(server.getRequestCount()).isEqualTo(2);
+        assertThat(calls("AI-G1", "http_429")).isEqualTo(1);
+        assertThat(calls("AI-G1", "ok")).isEqualTo(1);
+    }
+
+    @Test
+    void readLimitFollowsTheTimeLeftInTheTurnNotAFixedPerCallValue() {
+        var nanos = new java.util.concurrent.atomic.AtomicLong();
+        var budget = new TurnBudget(Duration.ofSeconds(38), nanos::get);
+        GeminiApiClient client = client(); // 설정된 읽기 한도 5초
+
+        // 남은 시간이 넉넉하면 설정된 읽기 한도가 상한이다.
+        assertThat(client.readLimit(budget, 2)).isEqualTo(Duration.ofSeconds(5));
+        // 앞 호출들이 30초를 썼다. 남은 8초를 뒤 호출과 나눈다.
+        nanos.addAndGet(Duration.ofSeconds(30).toNanos());
+        assertThat(client.readLimit(budget, 2)).isEqualTo(Duration.ofSeconds(4));
+        assertThat(client.readLimit(budget, 1)).isEqualTo(Duration.ofSeconds(5));
+    }
+
+    @Test
+    void aCallWithNoTimeLeftIsNotSentAndIsCountedAsSuch() {
+        var nanos = new java.util.concurrent.atomic.AtomicLong();
+        var budget = new TurnBudget(Duration.ofSeconds(38), nanos::get);
+        nanos.addAndGet(Duration.ofSeconds(37).toNanos() + Duration.ofMillis(500).toNanos());
+
+        assertThat(client().generateWithin(budget, 1, request("q"), DiaryOutput.class)).isEmpty();
+
+        assertThat(server.getRequestCount()).isZero();
+        assertThat(calls("AI-G1", "no_budget")).isEqualTo(1);
+    }
+
+    @Test
+    void aRateLimitedCallIsNotRetriedWhenTheTurnCannotAffordThePause() {
+        var nanos = new java.util.concurrent.atomic.AtomicLong();
+        var budget = new TurnBudget(Duration.ofSeconds(38), nanos::get);
+        // 남은 1.5초로 한 번은 부를 수 있지만, 1초 쉬고 다시 부를 시간은 없다.
+        nanos.addAndGet(Duration.ofSeconds(36).toNanos() + Duration.ofMillis(500).toNanos());
+        server.enqueue(new MockResponse().setResponseCode(429));
+
+        assertThat(client().generateWithin(budget, 1, request("q"), DiaryOutput.class)).isEmpty();
+
+        assertThat(server.getRequestCount()).isEqualTo(1);
+    }
+
+    @Test
+    void aTimedOutCallIsNotRetriedBecauseItAlreadySpentItsShare() {
+        // 남은 2.4초를 뒤 호출과 나눠 1.2초를 받는다. 그 안에 답이 없으면 한 번으로 끝낸다.
+        var budget = TurnBudget.startingNow(Duration.ofMillis(2400));
+        server.enqueue(jsonResponse("{}").setHeadersDelay(3, java.util.concurrent.TimeUnit.SECONDS));
+
+        long startedAt = System.nanoTime();
+        assertThat(client().generateWithin(budget, 2, request("q"), DiaryOutput.class)).isEmpty();
+
+        assertThat(Duration.ofNanos(System.nanoTime() - startedAt)).isLessThan(Duration.ofMillis(2000));
+        assertThat(server.getRequestCount()).isEqualTo(1);
+        assertThat(calls("AI-G1", "timeout")).isEqualTo(1);
+        // 뒤 호출의 몫은 남아 있다.
+        assertThat(budget.remaining()).isGreaterThan(Duration.ofMillis(900));
     }
 
     @Test

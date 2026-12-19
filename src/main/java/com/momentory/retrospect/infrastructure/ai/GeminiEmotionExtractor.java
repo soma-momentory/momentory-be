@@ -14,6 +14,7 @@ import com.momentory.retrospect.domain.EmotionPhase;
 import com.momentory.retrospect.domain.ExtractedEmotion;
 import com.momentory.retrospect.domain.ExtractedEvent;
 import com.momentory.retrospect.domain.RetrospectState;
+import com.momentory.retrospect.domain.TurnBudget;
 import com.momentory.retrospect.domain.assistant.EmotionExtraction;
 import com.momentory.retrospect.domain.assistant.EmotionExtractor;
 import com.momentory.retrospect.infrastructure.ai.GeminiStructuredOutputs.GeminiEmotion;
@@ -51,7 +52,10 @@ public class GeminiEmotionExtractor implements EmotionExtractor {
     public EmotionExtraction extract(RetrospectState state) {
         LlmRequest request = LlmRequest.of(state, LlmRole.G1, prompts.system(),
                 prompts.emotionExtractPrompt(state));
-        GeminiExtraction raw = llm.generate(request, GeminiExtraction.class).orElse(null);
+        // 회고의 마지막 턴에서는 뒤에 일기 쓰기가 남아 있다. 남은 시간의 절반까지만 기다린다.
+        TurnBudget budget = state.turnBudget();
+        GeminiExtraction raw = (budget == null ? llm.generate(request, GeminiExtraction.class)
+                : llm.generateWithin(budget, 2, request, GeminiExtraction.class)).orElse(null);
         if (raw == null) {
             return EmotionExtraction.empty();
         }
