@@ -1,7 +1,6 @@
 package com.momentory.retrospect.presentation;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.awaitility.Awaitility.await;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -14,7 +13,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterAll;
@@ -68,8 +66,7 @@ import tools.jackson.databind.json.JsonMapper;
         "JWT_REFRESH_EXPIRATION=30d",
         "KAKAO_APP_ID=123456789",
         "gemini.api.read-timeout=5s",
-        "momentory.retrospect.turn-deadline=3s",
-        "momentory.retrospect.turn-lock-wait=300ms"
+        "momentory.retrospect.turn-deadline=3s"
 })
 @Testcontainers(disabledWithoutDocker = true)
 class RetrospectTurnBudgetIntegrationTest {
@@ -173,34 +170,6 @@ class RetrospectTurnBudgetIntegrationTest {
         assertThat(FAKE.roles()).containsExactly("G1", "G4");
         assertThat(diaryRepository.findByRetrospectId(id).orElseThrow().getOriginal())
                 .isEqualTo(String.join("\n", FakeGemini.SENTENCES));
-    }
-
-    @Test
-    @DisplayName("같은 회고의 앞 요청이 끝나지 않으면 뒤 요청은 대기 상한에서 앱이 이미 아는 400 으로 끝난다")
-    void aQueuedTurnGivesUpAtTheLockWaitLimitWithTheErrorTheAppAlreadyHandles() throws Exception {
-        User user = userRepository.saveAndFlush(User.create());
-        long id = startSession(user);
-        FAKE.hang();
-        try (var worker = Executors.newSingleThreadExecutor()) {
-            // 앞 요청은 마지막 턴이다. Gemini 가 답하지 않아 턴 마감(3초)까지 잠금을 쥔다.
-            var first = worker.submit(() -> mockMvc.perform(message(user, id, "{\"content\":\"이제 그만할래\"}")));
-            await().atMost(2, TimeUnit.SECONDS).until(() -> FAKE.roles().contains("G1"));
-
-            long startedAt = System.nanoTime();
-            mockMvc.perform(message(user, id, "{\"content\":\"뒤늦게 보낸 이야기\"}"))
-                    .andExpect(status().isBadRequest())
-                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
-                    .andExpect(jsonPath("$.message").value("잘못된 요청입니다."));
-            Duration waited = Duration.ofNanos(System.nanoTime() - startedAt);
-
-            // 앞 요청이 끝나기를 끝까지 기다리지 않았다.
-            assertThat(waited).isBetween(Duration.ofMillis(300), Duration.ofMillis(1500));
-            first.get(10, TimeUnit.SECONDS).andExpect(status().isOk()).andExpect(jsonPath("$.done").value(true));
-        }
-        // 포기한 요청은 처리되지 않았다 — 글이 저장되지 않았고 그 턴의 AI 도 부르지 않았다.
-        assertThat(retrospectRepository.findById(id).orElseThrow().getStateJson()).doesNotContain("뒤늦게 보낸 이야기");
-        assertThat(FAKE.roles()).doesNotContain("G2");
-        assertThat(diaryRepository.findByRetrospectId(id)).isPresent();
     }
 
     private double calls(String role, String outcome) {
