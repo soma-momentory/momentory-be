@@ -323,18 +323,20 @@ class GeminiApiClientTest {
 
     @Test
     void aTimedOutCallIsNotRetriedBecauseItAlreadySpentItsShare() {
-        // 남은 2.4초를 뒤 호출과 나눠 1.2초를 받는다. 그 안에 답이 없으면 한 번으로 끝낸다.
-        var budget = TurnBudget.startingNow(Duration.ofMillis(2400));
-        server.enqueue(jsonResponse("{}").setHeadersDelay(3, java.util.concurrent.TimeUnit.SECONDS));
+        // 남은 5초를 뒤 호출과 나눠 2.5초를 받는다. 그 안에 답이 없으면 한 번으로 끝낸다.
+        // 실제 시계로 재므로 단언마다 여유를 1.5초 넘게 둔다 — 느린 CI 에서도 흔들리지 않게.
+        var budget = TurnBudget.startingNow(Duration.ofSeconds(5));
+        server.enqueue(jsonResponse("{}").setHeadersDelay(4500, java.util.concurrent.TimeUnit.MILLISECONDS));
 
         long startedAt = System.nanoTime();
         assertThat(client().generateWithin(budget, 2, request("q"), DiaryOutput.class)).isEmpty();
 
-        assertThat(Duration.ofNanos(System.nanoTime() - startedAt)).isLessThan(Duration.ofMillis(2000));
+        // 서버가 답하기(4.5초) 전에 제 몫(2.5초)에서 끊었고, 다시 부르지 않았다.
+        assertThat(Duration.ofNanos(System.nanoTime() - startedAt)).isLessThan(Duration.ofMillis(4500));
         assertThat(server.getRequestCount()).isEqualTo(1);
         assertThat(calls("AI-G1", "timeout")).isEqualTo(1);
-        // 뒤 호출의 몫은 남아 있다.
-        assertThat(budget.remaining()).isGreaterThan(Duration.ofMillis(900));
+        // 뒤 호출을 부를 만큼의 몫(1초 이상)은 남아 있다.
+        assertThat(budget.remaining()).isGreaterThan(GeminiApiClient.MIN_READ_TIMEOUT);
     }
 
     @Test

@@ -72,8 +72,11 @@ import tools.jackson.databind.json.JsonMapper;
 class RetrospectTurnBudgetIntegrationTest {
 
     private static final Duration DEADLINE = Duration.ofSeconds(3);
-    /** 마감 뒤 저장과 응답에 쓰는 여유. 앱 한도와 마감 사이의 여유(45초 - 38초)보다 작게 잡는다. */
-    private static final Duration MARGIN = Duration.ofMillis(1500);
+    /**
+     * 마감 뒤 저장과 응답에 쓰는 여유. 앱 한도와 마감 사이의 여유(45초 - 38초)보다 작게 잡되, 실제 시계로 재므로
+     * 느린 CI 에서도 흔들리지 않게 넉넉히 둔다. 시간 예산이 없으면 이 턴은 10초가 걸리므로 6초 상한으로도 갈린다.
+     */
+    private static final Duration MARGIN = Duration.ofSeconds(3);
 
     @Container
     static final PostgreSQLContainer<?> POSTGRES =

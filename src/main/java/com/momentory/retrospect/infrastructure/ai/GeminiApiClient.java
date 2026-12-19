@@ -179,8 +179,9 @@ public class GeminiApiClient {
      * 턴 마감 안에서만 기다리는 {@link #generate}. 읽기 한도를 호출마다 고정하지 않고 그때 남은 시간에서 정한다
      * ({@link #readLimit}). 몫이 바닥나면 부르지 않고 빈 결과를 준다 — 호출자는 실패와 같은 대체 경로로 간다.
      *
-     * <p>429 · 5xx 면 잠깐 쉬고 남은 몫 안에서 한 번 더 부른다. 시간 초과는 다시 부르지 않는다. 이미 제 몫을
-     * 다 썼고, 또 기다리면 뒤 호출의 몫을 깎는다.
+     * <p>429 · 5xx 면 잠깐 쉬고 한 번 더 부른다. 두 번째 호출의 한도는 그때 남은 시간을 다시 나눈 몫이다. 처음 받은
+     * 몫을 넘지 않는다는 보장은 없어서, 실패가 늦게 돌아온 날에는 뒤 호출의 몫이 줄 수 있다(턴 마감은 지켜진다).
+     * 시간 초과는 다시 부르지 않는다. 이미 제 몫을 다 썼고, 또 기다리면 뒤 호출의 몫을 더 깎는다.
      */
     public <T> Optional<T> generateWithin(TurnBudget budget, int requiredCallsLeft, LlmRequest request,
             Class<T> type) {
