@@ -1,5 +1,6 @@
 package com.momentory.auth.security;
 
+import jakarta.servlet.DispatcherType;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -36,6 +37,12 @@ public class SecurityConfiguration {
                 .httpBasic(AbstractHttpConfigurer::disable)
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(authorize -> authorize
+                        // 처리되지 않은 오류는 서블릿 컨테이너가 /error로 다시 들여보낸다. 이 재진입까지
+                        // 인가를 요구하면 토큰 없이 부르는 공개 경로의 500, 404, 405, 415가 모두 401로
+                        // 덮이고, 앱은 재발급의 401을 죽은 토큰으로 읽어 세션을 지운다. 재진입은 컨테이너만
+                        // 만들 수 있고 원래 요청은 이미 아래 규칙을 거쳤으므로, 여기서 다시 막지 않는다.
+                        // /error 경로를 공개 목록에 넣는 방법은 밖에서 직접 부르는 길까지 열어서 쓰지 않았다.
+                        .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                         .requestMatchers(PUBLIC_PATHS).permitAll()
                         .anyRequest().authenticated()
                 )
