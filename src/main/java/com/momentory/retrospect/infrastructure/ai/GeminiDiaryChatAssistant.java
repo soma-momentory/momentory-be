@@ -21,7 +21,7 @@ public class GeminiDiaryChatAssistant implements DiaryChatAssistant {
     private final PromptFactory prompts;
 
     public GeminiDiaryChatAssistant(GeminiApiClient llm, PromptFactory prompts) {
-        // G2의 읽기 대기만 제한한다. 마지막 턴의 G1·G4 호출 시간은 별도다(회고 API 한도 45초).
+        // G2의 읽기 대기는 고정한다. 마지막 턴의 G1·G4는 턴 마감까지 남은 시간을 나눠 쓴다(TurnBudget).
         this.llm = llm.withReadTimeout(TURN_TIMEOUT);
         this.prompts = prompts;
     }

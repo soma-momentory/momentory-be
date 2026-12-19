@@ -179,7 +179,7 @@ public class StrategyDiaryChat {
             askedForSide = reply.userAskedForSide();
         } else {
             state.logGenerationFailed();
-            usage.recordPoolSubstitution(state.id(), LlmRole.G2_FALLBACK.key(), Phase.DIARY_CHAT.key());
+            usage.recordPoolSubstitution(state.id(), LlmRole.G2_FAILED.key(), Phase.DIARY_CHAT.key());
             question = PLAIN_QUESTION;
         }
 

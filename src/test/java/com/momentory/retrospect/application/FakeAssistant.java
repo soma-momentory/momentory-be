@@ -42,6 +42,8 @@ class FakeAssistant
     final List<ExtractedEvent> events = new ArrayList<>();
     final List<ExtractedEmotion> emotions = new ArrayList<>();
     Emotion inferredEmotion;
+    /** 켜면 추출 실패 — 어댑터가 실패 때 주는 {@link EmotionExtraction#empty()} 를 그대로 돌려준다. */
+    boolean failExtract;
     // 감정 탐색 후보
 
     // 일기 생성
@@ -78,6 +80,9 @@ class FakeAssistant
     @Override
     public EmotionExtraction extract(RetrospectState state) {
         extractCalls++;
+        if (failExtract) {
+            return EmotionExtraction.empty();
+        }
         return new EmotionExtraction(List.copyOf(events), List.copyOf(emotions), inferredEmotion);
     }
 
