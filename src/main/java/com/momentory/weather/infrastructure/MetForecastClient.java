@@ -84,6 +84,8 @@ public class MetForecastClient {
             mine.completeExceptionally(exception);
             throw exception;
         } finally {
+            // Error 로 끝난 경우에도 기다리던 요청이 10초를 채우지 않게 한다. 이미 끝난 future 에는 아무 일도 하지 않는다.
+            mine.completeExceptionally(new IllegalStateException("weather fetch aborted"));
             inFlight.remove(key, mine);
         }
     }
