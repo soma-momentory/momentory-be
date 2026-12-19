@@ -437,7 +437,7 @@ public class RetrospectEngine {
         } else {
             // 고정 문구로 나간 턴은 기록에서 구분한다 — 전략을 골랐어도 그 문장은 모델이 쓴 것이 아니다.
             state.logGenerationFailed();
-            usage.recordPoolSubstitution(state.id(), LlmRole.G2_FALLBACK.key(),
+            usage.recordPoolSubstitution(state.id(), LlmRole.G2_FAILED.key(),
                     Phase.DIARY_CHAT.key());
             // 장애 때도 이 명확한 정정 답변을 공감 한마디로 끝내지 않는다.
             eventPending = command.content().replaceAll("\\s+", "")
@@ -694,10 +694,17 @@ public class RetrospectEngine {
     /** 대화 전체에서 감정을 뽑고 일기 초안을 만들어 state 에 담는다 — 종료 직전 한 번. */
     private void generateDiary(RetrospectState state) {
         EmotionExtraction extraction = emotionExtractor.extract(state);
+        // 실패해도 일기는 만든다. 대신 감정 · 사건 없이 나갔다는 사실과 대체 일기를 썼다는 사실을 남긴다.
+        if (extraction.failed()) {
+            usage.recordPoolSubstitution(state.id(), LlmRole.G1_FAILED.key(), Phase.DIARY_CHAT.key());
+        }
         state.events(extraction.events());
         state.emotions(extraction.emotions());
         state.inferredEmotion(extraction.inferredEmotion());
-        DiaryOutput out = diaryWriter.write(state).orElseGet(() -> fallbackDiary(state));
+        DiaryOutput out = diaryWriter.write(state).orElseGet(() -> {
+            usage.recordPoolSubstitution(state.id(), LlmRole.G4_FAILED.key(), Phase.DIARY_CHAT.key());
+            return fallbackDiary(state);
+        });
         state.diaryDraft(out.diary());
     }
 

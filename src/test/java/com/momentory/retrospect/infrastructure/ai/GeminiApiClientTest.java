@@ -1,5 +1,6 @@
 package com.momentory.retrospect.infrastructure.ai;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -36,6 +37,7 @@ class GeminiApiClientTest {
     private final ObjectMapper mapper = JsonMapper.builder().build();
     private MockWebServer server;
     private List<Object> events;
+    private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
 
     @BeforeEach
     void startServer() throws IOException {
@@ -171,6 +173,74 @@ class GeminiApiClientTest {
     }
 
     @Test
+    void everyCallIsCountedByRoleAndOutcomeSoThatSilentFailuresShowUp() throws Exception {
+        // HTTP 200 으로 대체 답이 나가는 실패들이다. 카운터가 없으면 어떤 지표에도 잡히지 않는다.
+        server.enqueue(new MockResponse().setResponseCode(429));
+        server.enqueue(new MockResponse().setResponseCode(429));
+        server.enqueue(new MockResponse().setResponseCode(402));
+        server.enqueue(new MockResponse().setResponseCode(400));
+        server.enqueue(new MockResponse().setResponseCode(503));
+        server.enqueue(structured("{\"diary\": 틀린 JSON"));
+        server.enqueue(jsonResponse(mapper.writeValueAsString(Map.of("candidates", List.of()))));
+        server.enqueue(jsonResponse(mapper.writeValueAsString(Map.of(
+                "candidates", List.of(Map.of("finishReason", "SAFETY"))))));
+        server.enqueue(structured(mapper.writeValueAsString(new DiaryOutput("잘 받은 일기.", null))));
+        for (int i = 0; i < 9; i++) {
+            client().generate(request("q"), DiaryOutput.class);
+        }
+        // 읽기 한도를 넘긴 호출.
+        server.enqueue(jsonResponse("{}").setHeadersDelay(1, java.util.concurrent.TimeUnit.SECONDS));
+        client().withReadTimeout(Duration.ofMillis(200)).generate(request("q"), DiaryOutput.class);
+
+        assertThat(calls("AI-G1", "http_429")).isEqualTo(2);
+        assertThat(calls("AI-G1", "http_402")).isEqualTo(1);
+        assertThat(calls("AI-G1", "http_4xx")).isEqualTo(1);
+        assertThat(calls("AI-G1", "http_5xx")).isEqualTo(1);
+        assertThat(calls("AI-G1", "parse")).isEqualTo(1);
+        assertThat(calls("AI-G1", "empty")).isEqualTo(1);
+        assertThat(calls("AI-G1", "blocked")).isEqualTo(1);
+        assertThat(calls("AI-G1", "ok")).isEqualTo(1);
+        assertThat(calls("AI-G1", "timeout")).isEqualTo(1);
+        // 꼬리표는 역할과 결과 둘뿐이다 — 세션 · 사용자 · 오류 메시지가 계열을 늘리지 않는다.
+        assertThat(meters.find(GeminiApiClient.CALLS_METRIC).counters())
+                .allSatisfy(counter -> assertThat(counter.getId().getTags())
+                        .extracting(io.micrometer.core.instrument.Tag::getKey).containsExactly("outcome", "role"));
+    }
+
+    @Test
+    void aConnectionFailureIsCountedApartFromATimeout() throws Exception {
+        server.shutdown();
+
+        assertThat(client().attempt(request("q"), DiaryOutput.class, null).retryable()).isTrue();
+        assertThat(calls("AI-G1", "io")).isEqualTo(1);
+        assertThat(calls("AI-G1", "timeout")).isZero();
+    }
+
+    @Test
+    void failureLogNamesTheExceptionTypeButNeverQuotesModelOutput() throws Exception {
+        // 숫자 자리에 문장이 오면 Jackson 의 오류 메시지가 그 문장을 인용한다. 모델 출력은 사용자 글을 옮긴 것일 수 있다.
+        String echoed = "모델이 옮겨 적은 사용자 문장";
+        String inner = "{\"emotions\":[{\"intensity\":\"" + echoed + "\"}]}";
+        server.enqueue(jsonResponse(mapper.writeValueAsString(Map.of(
+                "candidates", List.of(Map.of("content", Map.of("parts", List.of(Map.of("text", inner)))))))));
+        var clientLog = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(GeminiApiClient.class);
+        var appender = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        appender.start();
+        clientLog.addAppender(appender);
+        try {
+            assertThat(client().generate(request("q"),
+                    GeminiStructuredOutputs.GeminiExtraction.class)).isEmpty();
+        } finally {
+            clientLog.detachAppender(appender);
+        }
+
+        assertThat(appender.list).extracting(event -> event.getFormattedMessage())
+                .singleElement().asString()
+                .doesNotContain(echoed)
+                .contains("role=AI-G1", "outcome=parse", "error=InvalidFormatException");
+    }
+
+    @Test
     void attemptMarksServerErrorAndTimeoutRetryableButSafetyBlockNot() throws Exception {
         server.enqueue(new MockResponse().setResponseCode(429));
         assertThat(client().attempt(request("q"), DiaryOutput.class, null).retryable()).isTrue();
@@ -217,7 +287,18 @@ class GeminiApiClientTest {
                 server.url("/").toString(), "test-key", "gemini-flash-lite-latest",
                 0.7, Duration.ofSeconds(1), Duration.ofSeconds(5), "text-embedding-004");
         RestClient restClient = new GeminiApiClientConfiguration().geminiRestClient(properties, ObservationRegistry.NOOP);
-        return new GeminiApiClient(restClient, mapper, events::add, properties);
+        return new GeminiApiClient(restClient, mapper, events::add, properties, meters);
+    }
+
+    /** {@code llm.calls} 카운터에서 그 역할 · 결과로 센 횟수. 없으면 0. */
+    private double calls(String role, String outcome) {
+        var counter = meters.find(GeminiApiClient.CALLS_METRIC).tags("role", role, "outcome", outcome).counter();
+        return counter == null ? 0 : counter.count();
+    }
+
+    private MockResponse structured(String inner) {
+        return jsonResponse(mapper.writeValueAsString(Map.of(
+                "candidates", List.of(Map.of("content", Map.of("parts", List.of(Map.of("text", inner))))))));
     }
 
     private LlmRequest request(String user) {
