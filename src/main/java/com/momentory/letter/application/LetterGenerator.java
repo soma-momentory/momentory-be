@@ -227,7 +227,8 @@ public class LetterGenerator {
 
     /**
      * 게이트 ON · 열 때 보충 — 판정자도 생성 모델도 부르지 않고 정책을 새긴 기본 편지를 바로 저장한다. 뒤에서 남긴
-     * 정책이 있으면 그것을, 없으면 판정 없는 줄(D4)을 쓴다. AI 본문을 쓰면 검증이 끝날 때까지 사용자가 기다려야
+     * 정책이 있으면 그것을, 없으면 판정 없는 줄(D4)을 쓴다. 일기를 고친 편지는 둘 가운데 조심스러운 쪽을 쓴다
+     * ({@link #openAssessment}). AI 본문을 쓰면 검증이 끝날 때까지 사용자가 기다려야
      * 하는데, test2 에서 검증 호출은 중앙값 5.9초였고 4초 안에 끝난 것은 8~10%뿐이라 대부분 기본 편지로 닫혔다.
      */
     private Draft guardedOpenDraft(Letter letter, LetterMaterials m) {
@@ -259,14 +260,32 @@ public class LetterGenerator {
         return openAssessment(letter, m).policy();
     }
 
-    /** 열 때 쓸 정책과 로그 재료. 뒤에서 남긴 정책이 있으면 줄 이름을 stored 로 남긴다. */
+    /**
+     * 열 때 쓸 정책과 로그 재료. 뒤에서 남긴 정책을 쓰면 줄 이름을 stored 로 남긴다.
+     *
+     * <p>남긴 정책은 그 정책을 고를 때 본 일기에만 맞다. 일기를 고친 뒤 다시 만들기가 돌지 못했거나 아직 도는 중이면
+     * 남은 정책은 예전 일기의 것이다. 이때는 고친 일기로 방금 계산한 판정과 견줘 더 조심스러운 쪽을 쓴다. 방금 계산한
+     * 판정을 버리면 위험한 글로 고친 일기에 예전의 NORMAL 이 붙는다. 반대로 남긴 정책을 버리지도 않는다. 판정자는 대화에서
+     * 한 말도 함께 봤는데 열 때는 판정자를 부르지 않아, 규칙 검사만으로는 예전 판정을 내릴 근거가 없다.
+     */
     private LetterSafetyAssessor.Assessment openAssessment(Letter letter, LetterMaterials m) {
         LetterSafetyAssessor.Assessment a = assessor.assess(letter, m, false);
         if (m.crisis()) { // 안전 기록은 뒤에서 남긴 정책보다 늦게 생겼을 수 있다(P0-2 · P0-3)
             return a.withDecision(new LetterSafetyGate.Decision(LetterPolicy.QUIET, a.decision().row()));
         }
         LetterPolicy stored = letter.getSafetyPolicy();
-        return stored == null ? a : a.withDecision(new LetterSafetyGate.Decision(stored, "stored"));
+        if (stored == null || (remade(letter) && stored.ordinal() <= a.policy().ordinal())) {
+            return a;
+        }
+        return a.withDecision(new LetterSafetyGate.Decision(stored, "stored"));
+    }
+
+    /**
+     * 일기를 고쳐 다시 만드는 편지인가. 고친 표시가 올라 있거나, 다 만든 적이 있는데 지금 보여 줄 수 없는 편지다. 다 만든
+     * 편지가 다시 만들기에 들어가는 길은 일기 수정뿐이고, 들어가면서 고친 표시는 내려가므로 다 만든 시각도 함께 본다.
+     */
+    private static boolean remade(Letter letter) {
+        return letter.isStale() || letter.getGeneratedAt() != null;
     }
 
     private Optional<Draft> fullDraft(LetterMaterials m, LetterPolicy policy, List<String> fixes) {
