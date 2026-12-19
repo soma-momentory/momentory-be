@@ -31,6 +31,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -248,6 +249,41 @@ class LetterRecoveryIntegrationTest {
         verify(planner, times(1)).plan(org.mockito.ArgumentMatchers.eq(queued.getId()), anyString());
         verify(planner, times(1)).plan(org.mockito.ArgumentMatchers.eq(drawing.getId()), anyString());
         assertThat(letterRepository.findById(queued.getId()).orElseThrow().getAttemptCount()).isEqualTo(1);
+    }
+
+    @Test
+    void recoverySkipsRowsTouchedAfterThisProcessStarted() {
+        // 새 프로세스가 뜬 지 한 시간 — 20분 전 행은 이 프로세스가 넣은 것이라 큐에 아직 있다.
+        Object startedAt = ReflectionTestUtils.getField(recovery, "startedAt");
+        ReflectionTestUtils.setField(recovery, "startedAt", java.time.Instant.now().minus(Duration.ofHours(1)));
+        try {
+            Letter queued = letter(newUser(), yesterday(), "PENDING", 0, "20 minutes");
+            Letter drawing = readyLetter(newUser(), yesterday());
+            stuckPicture(drawing.getId(), "20 minutes");
+
+            assertThat(recovery.recover()).isZero();
+
+            assertThat(statusOf(queued)).isEqualTo("PENDING");
+            assertThat(pictureRepository.findById(drawing.getId()).orElseThrow().getStatus())
+                    .isEqualTo(LetterPictureStatus.GENERATING);
+        } finally {
+            ReflectionTestUtils.setField(recovery, "startedAt", startedAt);
+        }
+    }
+
+    @Test
+    void recoveredRegenerationAfterDiaryEditDoesNotDrawPicture() {
+        // 한 번 다 만든 편지(generated_at 있음)의 일기를 고쳐 다시 만들던 중 배포로 끊겼다.
+        // 수정으로 다시 만든 편지에는 그림을 새로 그리지 않는다(2026-11-18 결정).
+        Letter regenerating = letter(newUser(), yesterday(), "GENERATING", 1, "20 minutes");
+        jdbc.update("update letters set generated_at = now() - interval '1 day' where id = ?", regenerating.getId());
+
+        assertThat(recovery.recover()).isEqualTo(1);
+
+        await().atMost(Duration.ofSeconds(10)).until(() -> "READY".equals(statusOf(regenerating)));
+        verify(writer, times(1)).writeBody(any(), any(), anyList());
+        assertThat(pictureRepository.existsById(regenerating.getId())).isFalse();
+        verify(planner, never()).plan(anyLong(), anyString());
     }
 
     // ── 도우미 ───────────────────────────────────────────────────────────

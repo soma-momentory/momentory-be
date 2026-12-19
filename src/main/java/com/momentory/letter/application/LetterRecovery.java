@@ -55,6 +55,11 @@ public class LetterRecovery {
     private final LetterPictureGenerator pictures;
     private final LetterTaskLauncher launcher;
     private final MeterRegistry meters;
+    /**
+     * 이 프로세스가 뜬 시각 — 빈은 시작할 때 한 번 만들어진다. 이보다 늦게 손댄 행은 이 프로세스가 큐에 넣었거나 만드는
+     * 중이므로 복구하지 않는다(큐에서 15분 넘게 기다린 편지를 두 번 넣지 않게). 테스트가 바꿀 수 있게 final 이 아니다.
+     */
+    private Instant startedAt = Instant.now();
 
     public LetterRecovery(LetterRepository letterRepository, LetterPictureRepository pictureRepository,
             LetterGenerator generator, LetterPictureGenerator pictures, LetterTaskLauncher launcher,
@@ -80,13 +85,18 @@ public class LetterRecovery {
 
     /** 끊긴 편지와 그림을 실행기에 넣고, 넣은 개수를 돌려준다. */
     public int recover() {
-        Instant before = Instant.now().minus(RECOVER_AFTER);
+        Instant now = Instant.now();
+        Instant fifteenMinutesAgo = now.minus(RECOVER_AFTER);
+        Instant before = startedAt.isBefore(fifteenMinutesAgo) ? startedAt : fifteenMinutesAgo;
         LocalDate since = DayBoundary.today().minusDays(1);
-        List<Long> letters = letterRepository.findUnfinishedDiaryIds(before, since, MAX_ATTEMPTS, BATCH);
-        // 회고 커밋 뒤와 같은 작업이다 — 편지를 다 만든 다음 그림 자격을 보고 이어 그린다.
-        letters.forEach(diaryId -> launcher.launch(() -> {
-            generator.generateForDiary(diaryId);
-            pictures.generateForDiary(diaryId);
+        List<LetterRepository.Unfinished> letters = letterRepository.findUnfinished(before, since, MAX_ATTEMPTS, BATCH);
+        // 처음 만들던 편지는 회고 커밋 뒤와 같은 작업이다 — 편지를 다 만든 다음 그림 자격을 보고 이어 그린다.
+        // 일기를 고쳐 다시 만들던 편지는 그림을 잇지 않는다(수정으로는 새로 그리지 않는다, 2026-11-18 결정).
+        letters.forEach(l -> launcher.launch(() -> {
+            generator.generateForDiary(l.getDiaryId());
+            if (l.getFirstTime()) {
+                pictures.generateForDiary(l.getDiaryId());
+            }
         }));
         List<Long> drawings = pictureRepository.findStuckDiaryIds(before, since, BATCH);
         drawings.forEach(diaryId -> launcher.launch(() -> pictures.generateForDiary(diaryId)));
