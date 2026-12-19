@@ -137,7 +137,7 @@ public class GeminiPictureDrawer {
             return drawn;
         } catch (RuntimeException e) {
             log.warn("그림일기 그리기 실패 letter={} ({}ms): {}", letterId,
-                    (System.nanoTime() - startedAt) / 1_000_000L, e.toString());
+                    (System.nanoTime() - startedAt) / 1_000_000L, e.getClass().getSimpleName());
             return Optional.empty();
         }
     }
