@@ -117,6 +117,22 @@ class DailyMemoControllerIntegrationTest {
     }
 
     @Test
+    void contentLengthLimitIs2000() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        LocalDate date = LocalDate.of(2026, 8, 7);
+
+        mockMvc.perform(putDailyMemo(user, date, "가".repeat(2001)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        assertThat(dailyMemoRepository.countByUserIdAndMemoDate(user.getId(), date)).isZero();
+
+        mockMvc.perform(putDailyMemo(user, date, "가".repeat(2000)))
+                .andExpect(status().isOk());
+        assertThat(dailyMemoRepository.findByUserIdAndMemoDate(user.getId(), date).orElseThrow().getContent())
+                .hasSize(2000);
+    }
+
+    @Test
     void rejectsEmptyOrBlankContent() throws Exception {
         User user = userRepository.saveAndFlush(User.create());
         LocalDate date = LocalDate.of(2026, 8, 7);

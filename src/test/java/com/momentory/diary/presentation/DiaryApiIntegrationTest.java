@@ -365,6 +365,32 @@ class DiaryApiIntegrationTest {
     }
 
     @Test
+    @DisplayName("본문 수정 길이 상한 — 10,000자는 받고 10,001자는 400 이며 본문이 그대로다")
+    void updatingByRetrospectRespectsLengthLimit() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long diaryId = seedDiary(user, "원래 본문", Emotion.CALM, Instant.parse("2026-08-14T02:00:00Z"));
+        long retrospectId = jdbcTemplate.queryForObject(
+                "SELECT retrospect_id FROM diaries WHERE id = ?", Long.class, diaryId);
+
+        mockMvc.perform(put("/api/v1/diaries/by-retrospect/{retrospectId}", retrospectId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(user))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"original\":\"" + "가".repeat(10_001) + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        org.junit.jupiter.api.Assertions.assertEquals("원래 본문", jdbcTemplate.queryForObject(
+                "SELECT original FROM diaries WHERE id = ?", String.class, diaryId));
+
+        mockMvc.perform(put("/api/v1/diaries/by-retrospect/{retrospectId}", retrospectId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(user))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"original\":\"" + "가".repeat(10_000) + "\"}"))
+                .andExpect(status().isOk());
+        org.junit.jupiter.api.Assertions.assertEquals(10_000, jdbcTemplate.queryForObject(
+                "SELECT length(original) FROM diaries WHERE id = ?", Integer.class, diaryId));
+    }
+
+    @Test
     @DisplayName("본문 수정은 인증이 필요하다 — 없으면 401")
     void updateRequiresAuthentication() throws Exception {
         mockMvc.perform(put("/api/v1/diaries/by-retrospect/{retrospectId}", 1)
