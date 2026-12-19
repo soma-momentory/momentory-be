@@ -40,7 +40,8 @@ import static org.springframework.security.test.web.servlet.setup.SecurityMockMv
 @SpringBootTest(properties = {
         "JWT_SECRET=JZP9amP0y2bXk2LG9f9piS5jH3vK9B5w7qxgEriqMA4=",
         "JWT_REFRESH_EXPIRATION=30d",
-        "KAKAO_APP_ID=123456789"
+        "KAKAO_APP_ID=123456789",
+        "spring.jpa.properties.hibernate.generate_statistics=true"
 })
 @Testcontainers(disabledWithoutDocker = true)
 class ScheduleControllerIntegrationTest {
@@ -59,6 +60,7 @@ class ScheduleControllerIntegrationTest {
     @Autowired UserRepository userRepository;
     @Autowired ScheduleRepository scheduleRepository;
     @Autowired AccessTokenIssuer accessTokenIssuer;
+    @Autowired jakarta.persistence.EntityManagerFactory entityManagerFactory;
 
     private MockMvc mockMvc;
 
@@ -364,6 +366,88 @@ class ScheduleControllerIntegrationTest {
                 .andExpect(jsonPath("$.created").value(0))
                 .andExpect(jsonPath("$.updated").value(0))
                 .andExpect(jsonPath("$.deleted").value(0));
+    }
+
+    @Test
+    void resendingTheSameCalendarSnapshotDoesNotLoadManualSchedulesInRange() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        // 11월 실험과 같은 조건: 동기화 범위 안에 수동 일정 500건, 캘린더 일정 13건.
+        List<Schedule> manuals = new java.util.ArrayList<>();
+        for (int i = 0; i < 500; i++) {
+            manuals.add(Schedule.createManual(user.getId(), LocalDate.of(2026, 8, 1 + i % 31), "수동 " + i, i / 31));
+        }
+        scheduleRepository.saveAllAndFlush(manuals);
+        StringBuilder events = new StringBuilder();
+        for (int i = 0; i < 13; i++) {
+            if (i > 0) events.append(',');
+            events.append("{\"externalId\":\"calendar-%d\",\"date\":\"2026-08-%02d\",\"title\":\"캘린더 %d\"}"
+                    .formatted(i, 1 + i * 2, i));
+        }
+        String body = "{\"from\":\"2026-08-01\",\"to\":\"2026-08-31\",\"events\":[" + events + "]}";
+        mockMvc.perform(sync(user, body)).andExpect(status().isOk()).andExpect(jsonPath("$.created").value(13));
+
+        var statistics = entityManagerFactory.unwrap(org.hibernate.SessionFactory.class).getStatistics();
+        statistics.clear();
+        mockMvc.perform(sync(user, body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.created").value(0))
+                .andExpect(jsonPath("$.updated").value(0))
+                .andExpect(jsonPath("$.deleted").value(0));
+        // 사용자 1건과 보낸 캘린더 일정 13건만 읽는다. 고치기 전에는 범위 안 수동 일정까지 514건이었다.
+        assertThat(statistics.getEntityLoadCount()).isEqualTo(14);
+
+        // 새 일정이 하나 섞여도 그 날짜의 표시 순서 최댓값만 읽으므로 엔티티 수는 같다.
+        statistics.clear();
+        String withNew = body.replace("]}", ",{\"externalId\":\"calendar-new\",\"date\":\"2026-08-02\",\"title\":\"새 일정\"}]}");
+        mockMvc.perform(sync(user, withNew)).andExpect(status().isOk()).andExpect(jsonPath("$.created").value(1));
+        assertThat(statistics.getEntityLoadCount()).isEqualTo(14);
+        assertThat(scheduleRepository.findByUserIdAndScheduleDateAndDeletedAtIsNullOrderByDisplayOrderAscIdAsc(
+                user.getId(), LocalDate.of(2026, 8, 2))).last().satisfies(created -> {
+            assertThat(created.getTitle()).isEqualTo("새 일정");
+            assertThat(created.getDisplayOrder()).isEqualTo(17L);
+        });
+    }
+
+    @Test
+    void newCalendarSchedulesContinueDisplayOrderAfterActiveSchedulesOfTheirDate() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        User anotherUser = userRepository.saveAndFlush(User.create());
+        LocalDate busy = LocalDate.of(2026, 8, 10);
+        LocalDate empty = LocalDate.of(2026, 8, 11);
+        Schedule deleted = Schedule.createManual(user.getId(), busy, "삭제된 일정", 9L);
+        deleted.delete(java.time.Instant.parse("2026-08-01T00:00:00Z"));
+        scheduleRepository.saveAllAndFlush(List.of(
+                Schedule.createManual(user.getId(), busy, "수동 0", 0L),
+                Schedule.createManual(user.getId(), busy, "수동 3", 3L),
+                Schedule.createCalendar(user.getId(), "calendar-old", busy, "기존 캘린더", 4L),
+                deleted,
+                Schedule.createManual(anotherUser.getId(), empty, "다른 사용자", 7L),
+                Schedule.createManual(user.getId(), LocalDate.of(2026, 8, 20), "새 일정 없는 날", 30L)));
+
+        mockMvc.perform(sync(user, """
+                {"from":"2026-08-01","to":"2026-08-31","events":[
+                  {"externalId":"calendar-old","date":"2026-08-10","title":"기존 캘린더"},
+                  {"externalId":"calendar-b","date":"2026-08-10","title":"나중 제목"},
+                  {"externalId":"calendar-a","date":"2026-08-10","title":"가 제목"},
+                  {"externalId":"calendar-c","date":"2026-08-11","title":"빈 날"}
+                ]}
+                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.created").value(3))
+                .andExpect(jsonPath("$.updated").value(0))
+                .andExpect(jsonPath("$.deleted").value(0));
+
+        assertThat(scheduleRepository.findByUserIdAndScheduleDateAndDeletedAtIsNullOrderByDisplayOrderAscIdAsc(user.getId(), busy))
+                .extracting(Schedule::getTitle, Schedule::getDisplayOrder)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("수동 0", 0L),
+                        org.assertj.core.groups.Tuple.tuple("수동 3", 3L),
+                        org.assertj.core.groups.Tuple.tuple("기존 캘린더", 4L),
+                        org.assertj.core.groups.Tuple.tuple("가 제목", 5L),
+                        org.assertj.core.groups.Tuple.tuple("나중 제목", 6L));
+        assertThat(scheduleRepository.findByUserIdAndScheduleDateAndDeletedAtIsNullOrderByDisplayOrderAscIdAsc(user.getId(), empty))
+                .extracting(Schedule::getTitle, Schedule::getDisplayOrder)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple("빈 날", 0L));
     }
 
     @Test
