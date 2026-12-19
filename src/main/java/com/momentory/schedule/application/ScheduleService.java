@@ -130,9 +130,16 @@ public class ScheduleService {
                 .findByUserIdAndSourceAndScheduleDateBetweenAndDeletedAtIsNull(
                         userId, ScheduleSource.CALENDAR, from, to
                 );
-        Map<LocalDate, Long> nextDisplayOrder = nextDisplayOrders(
-                scheduleRepository.findByUserIdAndScheduleDateBetweenAndDeletedAtIsNull(userId, from, to)
-        );
+        // 새 일정이 놓일 날짜의 표시 순서 최댓값만 읽는다. 다시 보낸 묶음처럼 새 일정이 없으면 읽지 않는다.
+        Set<LocalDate> newDates = incomingByExternalId.values().stream()
+                .filter(event -> !existingByExternalId.containsKey(event.externalId()))
+                .map(CalendarSyncEvent::date)
+                .collect(Collectors.toSet());
+        Map<LocalDate, Long> nextDisplayOrder = new HashMap<>();
+        if (!newDates.isEmpty()) {
+            scheduleRepository.findMaxDisplayOrders(userId, newDates)
+                    .forEach(row -> nextDisplayOrder.put(row.getScheduleDate(), row.getMaxDisplayOrder() + 1L));
+        }
 
         int created = 0;
         int updated = 0;
@@ -233,13 +240,5 @@ public class ScheduleService {
         if (from.isAfter(to) || events.stream().anyMatch(event -> event.date().isBefore(from) || event.date().isAfter(to))) {
             throw new InvalidCalendarSyncException();
         }
-    }
-
-    private Map<LocalDate, Long> nextDisplayOrders(List<Schedule> schedules) {
-        Map<LocalDate, Long> next = new HashMap<>();
-        for (Schedule schedule : schedules) {
-            next.merge(schedule.getScheduleDate(), schedule.getDisplayOrder() + 1L, Math::max);
-        }
-        return next;
     }
 }

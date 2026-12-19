@@ -104,8 +104,11 @@ public class DiaryEmotionService {
             }
         } else if (source != null && source.getUserId().equals(diary.getUserId())) {
             var state = states.diaryEmotions(source.getStateJson());
+            java.util.Set<Integer> seen = new java.util.HashSet<>();
             for (var event : state.events()) {
-                if (event.topicLabel() == null) continue;
+                // 사건 번호는 모델이 준 값 그대로 저장된다. 1보다 작거나 앞 사건과 겹치는 번호는 버리고,
+                // 그 사건에 묶인 감정은 아래에서 사건 없는 감정으로 돌린다. 한 장 때문에 목록 전체가 실패하지 않게 한다.
+                if (event.topicLabel() == null || event.id() < 1 || !seen.add(event.id())) continue;
                 List<Emotion> emotions = state.emotions().stream()
                         .filter(emotion -> emotion.normalized() != null)
                         .filter(emotion -> emotion.eventId() != null && emotion.eventId() == event.id()
