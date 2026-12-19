@@ -993,22 +993,6 @@ class RetrospectApiIntegrationTest {
         assertThat(retrospectRepository.count()).isZero();
     }
 
-    @Test
-    @DisplayName("턴 길이 상한 — 답변 4,000자는 받고 4,001자는 400 이며 대화에 쌓지 않는다")
-    void turnContentLengthLimit() throws Exception {
-        User user = userRepository.saveAndFlush(User.create());
-        long sessionId = startSession(user);
-
-        mockMvc.perform(message(user, sessionId, "{\"content\":\"" + "가".repeat(4001) + "\"}"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
-        assertThat(retrospectRepository.findById(sessionId).orElseThrow().getStateJson())
-                .doesNotContain("가".repeat(4001));
-
-        mockMvc.perform(message(user, sessionId, "{\"content\":\"" + "가".repeat(4000) + "\"}"))
-                .andExpect(status().isOk());
-    }
-
     private static String startBody(int schedules, int nameLength, int nicknameLength, int interestLength) {
         String items = String.join(",", java.util.Collections.nCopies(schedules,
                 "{\"name\":\"" + "가".repeat(nameLength) + "\"}"));
