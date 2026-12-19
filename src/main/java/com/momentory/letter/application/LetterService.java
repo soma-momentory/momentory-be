@@ -14,7 +14,6 @@ import com.momentory.common.time.DayBoundary;
 import com.momentory.letter.domain.Letter;
 import com.momentory.letter.domain.LetterAction;
 import com.momentory.letter.domain.LetterPicture;
-import com.momentory.letter.domain.LetterPictureStatus;
 import com.momentory.letter.domain.LetterPolicy;
 import com.momentory.letter.domain.LetterStatus;
 import com.momentory.letter.infrastructure.LetterActionRepository;
@@ -176,12 +175,12 @@ public class LetterService {
 
     /**
      * 그림일기 — 열 수 있는 내 편지의 다 그린 그림만 준다. 아직 열 수 없는 편지(04:00 전)는 편지와 같이 없는 것처럼
-     * 다뤄, 편지보다 그림을 먼저 보는 일이 없게 한다.
+     * 다뤄, 편지보다 그림을 먼저 보는 일이 없게 한다. 일기를 고쳐 다시 만든 편지에 남은 옛 그림도 주지 않는다.
      */
     @Transactional(readOnly = true)
     public LetterPictureView picture(Long userId, Long id) {
         Letter letter = openable(userId, id, DayBoundary.today());
-        if (!pictureProperties.allows(letter.getUserId()) || !letter.allowsPicture()) {
+        if (!hasPicture(letter)) {
             throw new LetterPictureNotFoundException();
         }
         return pictureRepository.findById(letter.getId())
@@ -190,9 +189,10 @@ public class LetterService {
                 .orElseThrow(LetterPictureNotFoundException::new);
     }
 
+    /** 편지와 그림 API 가 같은 기준을 쓴다. 다시 만든 편지에 남은 옛 그림은 저장소 쿼리가 걸러 낸다. */
     private boolean hasPicture(Letter letter) {
         return pictureProperties.allows(letter.getUserId()) && letter.allowsPicture()
-                && pictureRepository.existsByLetterIdAndStatus(letter.getId(), LetterPictureStatus.READY);
+                && pictureRepository.existsDrawnForCurrentLetter(letter.getId());
     }
 
     /** 조용한 편지는 도움받을 곳 전부, 안전 게이트가 조심스럽게(GENTLE) 쓴 편지는 첫 줄(24시간 상담) 하나. */

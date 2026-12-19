@@ -54,6 +54,7 @@ import com.momentory.auth.token.application.AccessTokenIssuer;
 import com.momentory.common.time.DayBoundary;
 import com.momentory.diary.domain.Diary;
 import com.momentory.diary.infrastructure.DiaryRepository;
+import com.momentory.letter.application.LetterGenerator;
 import com.momentory.letter.application.LetterPictureGenerator;
 import com.momentory.letter.application.LetterVerification;
 import com.momentory.letter.application.RiskJudgment;
@@ -127,6 +128,7 @@ class LetterPictureIntegrationTest {
     @Autowired LetterRepository letterRepository;
     @Autowired LetterPictureRepository pictureRepository;
     @Autowired LetterPictureGenerator pictureGenerator;
+    @Autowired LetterGenerator generator;
     @Autowired RetrospectStateCodec codec;
     @Autowired TransactionTemplate transaction;
     @Autowired ApplicationEventPublisher events;
@@ -265,6 +267,46 @@ class LetterPictureIntegrationTest {
                     .andExpect(status().isNotFound())
                     .andExpect(jsonPath("$.code").value("LETTER_PICTURE_NOT_FOUND"));
         }
+    }
+
+    @Test
+    void pictureOfOldDiaryIsHiddenAfterLetterIsRemadeFromEditedDiary() throws Exception {
+        when(judge.judge(any(), any(), anyList(), anyList())).thenReturn(Optional.of(new RiskJudgment(SafetyLevel.NONE,
+                SafetyLevel.NONE, SafetyLevel.NONE, RiskJudgment.Trajectory.STABLE, false, List.of())));
+        when(verifier.verify(any(), any(), any(), any())).thenReturn(LetterVerification.of(List.of()));
+        when(writer.writeBody(any(), any(), anyList())).thenReturn(Optional.of(
+                new Body(null, "친구가 곁에 있다는 것만으로 하루가 따뜻해졌네요.", "오늘 밤엔 친구 이야기부터 물어볼게요.")));
+        User user = userRepository.saveAndFlush(User.create());
+        LocalDate yesterday = DayBoundary.today().minusDays(1);
+        Diary diary = diaryOf(user);
+        Letter letter = letterRepository.save(Letter.pending(user.getId(), diary.getId(), yesterday));
+        // 회고 커밋 뒤와 같은 순서다. 편지를 다 만든 다음 그림을 그린다.
+        generator.generateForDiary(diary.getId());
+        pictureGenerator.generateForDiary(diary.getId());
+        mockMvc.perform(authed(get("/api/v1/letters/{date}", yesterday), user))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("READY"))
+                .andExpect(jsonPath("$.hasPicture").value(true));
+
+        // 열기 전에 일기를 고쳤고, 고친 일기로 편지를 다시 만들었다. 그림은 다시 그리지 않는다(2026-11-18 결정).
+        jdbc.update("update diaries set original = ? where id = ?", "혼자 도서관에 가서 조용히 책을 읽었다.", diary.getId());
+        jdbc.update("update letters set stale = true where diary_id = ? and opened_at is null", diary.getId());
+        generator.generateForDiary(diary.getId());
+
+        // 다시 만든 편지도 READY, NORMAL 이지만 남은 그림은 고치기 전 일기를 그린 것이라 내보내지 않는다.
+        mockMvc.perform(authed(get("/api/v1/letters/{date}", yesterday), user))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("READY"))
+                .andExpect(jsonPath("$.hasPicture").value(false));
+        mockMvc.perform(authed(get("/api/v1/letters/{id}/picture", letter.getId()), user))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("LETTER_PICTURE_NOT_FOUND"));
+        // 행과 그림은 지우지 않았고, 새로 그리지도 않았다.
+        LetterPicture kept = pictureRepository.findById(letter.getId()).orElseThrow();
+        assertThat(kept.isReady()).isTrue();
+        assertThat(kept.getImage()).isNotEmpty();
+        verify(planner, times(1)).plan(anyLong(), anyString());
+        verify(drawer, times(1)).draw(anyLong(), any());
     }
 
     @Test

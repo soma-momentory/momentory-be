@@ -11,7 +11,6 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.momentory.letter.domain.LetterPicture;
-import com.momentory.letter.domain.LetterPictureStatus;
 
 public interface LetterPictureRepository extends JpaRepository<LetterPicture, Long> {
 
@@ -50,5 +49,18 @@ public interface LetterPictureRepository extends JpaRepository<LetterPicture, Lo
     List<Long> findStuckDiaryIds(@Param("stuckBefore") Instant stuckBefore, @Param("since") LocalDate since,
             @Param("limit") int limit);
 
-    boolean existsByLetterIdAndStatus(Long letterId, LetterPictureStatus status);
+    /**
+     * 지금 편지와 함께 보여 줄 그림이 있는가. 다 그렸고, 편지를 다 만든 뒤에 그리기 시작한 그림만이다.
+     *
+     * <p>그림은 편지 글을 다 만든 다음에 그리기 시작한다. 일기를 고쳐 편지를 다시 만들면 다 만든 시각만 새로 찍히고
+     * 그림은 다시 그리지 않으므로(2026-11-18 결정), 그 시각보다 먼저 시작한 그림은 고치기 전 일기를 그린 것이다. 행과
+     * 그림은 지우지 않고 응답에서만 뺀다. 끊긴 그림을 복구가 다시 그렸다면 시작 시각이 새로 찍히고 그때의 일기를 그린다.
+     */
+    @Query("""
+            select count(p) > 0 from LetterPicture p join Letter l on l.id = p.letterId
+             where p.letterId = :letterId
+               and p.status = com.momentory.letter.domain.LetterPictureStatus.READY
+               and (l.generatedAt is null or p.startedAt >= l.generatedAt)
+            """)
+    boolean existsDrawnForCurrentLetter(@Param("letterId") Long letterId);
 }
