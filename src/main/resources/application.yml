@@ -14,13 +14,6 @@ spring:
   flyway:
     enabled: true
     clean-disabled: true
-  datasource:
-    hikari:
-      data-source-properties:
-        # PostgreSQL이 오류에 붙여 보내는 상세(유일 제약 위반의 키 값, CHECK와 NOT NULL 위반의 행 전체)를
-        # 예외 문장에서 뺀다. Hibernate와 기본 오류 로그가 그 문장을 그대로 남기므로, 켜 두면 소셜 ID나
-        # 일기와 편지 본문이 로그에 들어갈 수 있다. 제약 이름과 SQLSTATE는 그대로 남는다.
-        logServerErrorDetail: false
 
 app:
   time-zone: Asia/Seoul
@@ -135,12 +128,6 @@ momentory:
       user-ids: ${LETTER_PICTURE_USER_IDS:}
       plan-model: ${LETTER_PICTURE_PLAN_MODEL:gemini-3.8-flash}
       image-model: ${LETTER_PICTURE_IMAGE_MODEL:gemini-3.1-flash-lite-image}
-  retrospect:
-    # 회고 한 턴이 AI 를 기다리는 마감 — 요청을 받은 때부터 잰다. 앱은 회고 요청을 45초에서 끊으므로 그보다 짧아야
-    # 하고, 남는 7초는 저장과 응답이 오가는 데 쓴다. 마지막 턴의 감정 추출과 일기 쓰기는 읽기 한도를 고정하지 않고
-    # 이 마감까지 남은 시간을 나눠 쓴다(앞 호출이 빨리 끝나면 넉넉히, 느린 날에만 짧게). 빈 값이나 0 이하를 주면
-    # 서버가 기본값 38초를 쓴다.
-    turn-deadline: ${RETROSPECT_TURN_DEADLINE:38s}
   judge:
     # 턴 판단을 켤 사용자 id 목록(쉼표 구분). 비어 있으면 아무에게도 켜지 않는다.
     # 대화 원문이 TypeSafe 로 나가므로, 처리위탁 고지 전에는 테스트 계정과 동의한 참여자만 넣는다.
