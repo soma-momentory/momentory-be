@@ -16,6 +16,11 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -41,6 +46,11 @@ public class MetForecastClient {
                 return remaining.isNegative() ? Duration.ZERO : remaining;
             })).build();
 
+    // 진행 중인 외부 호출. 호출이 끝나면 바로 지우므로 동시에 조회 중인 셀 수보다 커지지 않는다.
+    private final ConcurrentHashMap<String, CompletableFuture<CurrentWeather>> inFlight = new ConcurrentHashMap<>();
+    // 연결 3초와 읽기 5초를 다 쓴 호출보다 조금 길게 기다린다.
+    private static final Duration FOLLOWER_WAIT = Duration.ofSeconds(10);
+
     private record Cached(CurrentWeather weather, Instant expiresAt) {}
 
     public MetForecastClient(@Value("${weather.base-url:https://api.met.no}") String baseUrl,
@@ -59,6 +69,44 @@ public class MetForecastClient {
         String lon = String.format(Locale.ROOT, "%.2f", longitude);
         String key = lat + "," + lon;
         Instant now = Instant.now();
+        Cached cached = cache.getIfPresent(key);
+        if (cached != null && cached.expiresAt().isAfter(now)) return cached.weather();
+        // 같은 셀에 동시에 온 미스는 먼저 온 요청의 외부 호출 하나를 함께 기다린다.
+        // 실패도 함께 받지만 캐시에는 남기지 않고, 끝나면 표에서 지워 다음 요청이 다시 부른다.
+        CompletableFuture<CurrentWeather> mine = new CompletableFuture<>();
+        CompletableFuture<CurrentWeather> running = inFlight.putIfAbsent(key, mine);
+        if (running != null) return await(running);
+        try {
+            CurrentWeather weather = fetch(key, lat, lon, now);
+            mine.complete(weather);
+            return weather;
+        } catch (RuntimeException exception) {
+            mine.completeExceptionally(exception);
+            throw exception;
+        } finally {
+            // Error 로 끝난 경우에도 기다리던 요청이 10초를 채우지 않게 한다. 이미 끝난 future 에는 아무 일도 하지 않는다.
+            mine.completeExceptionally(new IllegalStateException("weather fetch aborted"));
+            inFlight.remove(key, mine);
+        }
+    }
+
+    private static CurrentWeather await(CompletableFuture<CurrentWeather> running) {
+        try {
+            return running.get(FOLLOWER_WAIT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (ExecutionException exception) {
+            if (exception.getCause() instanceof WeatherUpstreamException upstream)
+                throw new WeatherUpstreamException(upstream.reason());
+            throw new WeatherUpstreamException(WeatherUpstreamException.Reason.FAILED);
+        } catch (TimeoutException exception) {
+            throw new WeatherUpstreamException(WeatherUpstreamException.Reason.TIMEOUT);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new WeatherUpstreamException(WeatherUpstreamException.Reason.FAILED);
+        }
+    }
+
+    private CurrentWeather fetch(String key, String lat, String lon, Instant now) {
+        // 먼저 온 요청이 끝나고 표에서 빠지기 직전에 들어온 요청은 방금 채운 캐시를 쓴다.
         Cached cached = cache.getIfPresent(key);
         if (cached != null && cached.expiresAt().isAfter(now)) return cached.weather();
         if (backoffUntil.isAfter(now) || !permitMetRequest(now))

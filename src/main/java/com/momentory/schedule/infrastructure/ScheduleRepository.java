@@ -3,6 +3,8 @@ package com.momentory.schedule.infrastructure;
 import com.momentory.schedule.domain.Schedule;
 import com.momentory.schedule.domain.ScheduleSource;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 import java.time.LocalDate;
 import java.util.Collection;
@@ -36,11 +38,19 @@ public interface ScheduleRepository extends JpaRepository<Schedule, Long> {
             LocalDate to
     );
 
-    List<Schedule> findByUserIdAndScheduleDateBetweenAndDeletedAtIsNull(
-            Long userId,
-            LocalDate from,
-            LocalDate to
-    );
+    @Query("""
+            select s.scheduleDate as scheduleDate, max(s.displayOrder) as maxDisplayOrder
+            from Schedule s
+            where s.userId = :userId and s.scheduleDate in :dates and s.deletedAt is null
+            group by s.scheduleDate
+            """)
+    List<MaxDisplayOrder> findMaxDisplayOrders(@Param("userId") Long userId, @Param("dates") Collection<LocalDate> dates);
+
+    interface MaxDisplayOrder {
+        LocalDate getScheduleDate();
+
+        long getMaxDisplayOrder();
+    }
 
     List<Schedule> findByUserIdAndScheduleDateBetweenAndHiddenFalseAndDeletedAtIsNullOrderByScheduleDateAscDisplayOrderAscIdAsc(
             Long userId,
