@@ -224,16 +224,20 @@ class WeeklyReportV2ApiIntegrationTest {
         seedDiary(retrospect("친구랑 오랜만에 한참 웃었다", Emotion.CALM, "친구와 저녁"), Emotion.CALM, SUNDAY);
         seedDiary(retrospect("어깨가 가벼워진 기분이었다", Emotion.PROUD, "발표"), Emotion.PROUD, SUNDAY.plusDays(7));
         java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(2);
-        java.util.concurrent.atomic.AtomicBoolean together = new java.util.concurrent.atomic.AtomicBoolean();
+        // 두 작성이 각자 상대가 들어온 것을 봐야 한다. 마지막 값만 남기면 줄을 서서 돌아도 통과한다.
+        java.util.concurrent.atomic.AtomicInteger together = new java.util.concurrent.atomic.AtomicInteger();
         when(writer.write(any(), any(), any(), any())).thenAnswer(inv -> {
             entered.countDown();
-            together.set(entered.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            if (entered.await(3, java.util.concurrent.TimeUnit.SECONDS)) {
+                together.incrementAndGet();
+            }
             return Optional.of(new GeminiWeeklyReportWriter.Draft("한 주의 표지 " + inv.getArgument(1), null, null, null));
         });
 
         List<String> covers = openTogether("2026-08-19", "2026-08-26");
 
-        org.assertj.core.api.Assertions.assertThat(together).isTrue();
+        org.assertj.core.api.Assertions.assertThat(together.get()).as("두 작성이 함께 돌았다").isEqualTo(2);
+        verify(writer, times(2)).write(any(), any(), any(), any());
         org.assertj.core.api.Assertions.assertThat(covers)
                 .containsExactly("한 주의 표지 2026-08-16", "한 주의 표지 2026-08-23");
         org.assertj.core.api.Assertions.assertThat(writingRepository.count()).isEqualTo(2);
