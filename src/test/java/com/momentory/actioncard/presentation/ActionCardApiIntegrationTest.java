@@ -276,6 +276,28 @@ class ActionCardApiIntegrationTest {
     }
 
     @Test
+    @DisplayName("느낀 점 길이 상한 — 2,000자는 받고 2,001자는 400 이며 상태를 바꾸지 않는다")
+    void reflectionLengthLimit() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long cardId = seedCard(user, "상황", "행동", Instant.parse("2026-08-10T01:00:00Z"));
+
+        mockMvc.perform(put("/api/v1/action-cards/{id}/completion", cardId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(user))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"done\":true,\"reflection\":\"" + "가".repeat(2001) + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        assertCard(cardId, false, false, null);
+
+        mockMvc.perform(put("/api/v1/action-cards/{id}/completion", cardId)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(user))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"done\":true,\"reflection\":\"" + "가".repeat(2000) + "\"}"))
+                .andExpect(status().isOk());
+        assertCard(cardId, true, true, "가".repeat(2000));
+    }
+
+    @Test
     @DisplayName("완료 여부 누락은 400")
     void missingDoneIs400() throws Exception {
         User user = userRepository.saveAndFlush(User.create());
