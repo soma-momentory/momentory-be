@@ -61,6 +61,9 @@ import com.momentory.user.infrastructure.UserRepository;
 @Service
 public class RetrospectService {
 
+    /** 턴 마감의 기본값 — 앱의 요청 한도 45초에서 저장과 응답에 쓸 7초를 남겼다. */
+    static final Duration DEFAULT_TURN_DEADLINE = Duration.ofSeconds(38);
+
     private record SessionKey(Long userId, Long retrospectId) {
     }
 
@@ -99,7 +102,7 @@ public class RetrospectService {
             @Value("${momentory.judge.user-ids:}") Set<Long> judgeUserIds,
             @Value("${momentory.strategy.user-ids:}") Set<Long> strategyUserIds,
             @Value("${momentory.strategy.all-users:false}") boolean strategyAllUsers,
-            @Value("${momentory.retrospect.turn-deadline:38s}") Duration turnDeadline) {
+            @Value("${momentory.retrospect.turn-deadline:}") Duration turnDeadline) {
         this.transactions = transactions;
         this.engine = engine;
         this.retrospectRepository = retrospectRepository;
@@ -119,7 +122,15 @@ public class RetrospectService {
         this.judgeUserIds = Set.copyOf(judgeUserIds);
         this.strategyUserIds = Set.copyOf(strategyUserIds);
         this.strategyAllUsers = strategyAllUsers;
-        this.turnDeadline = turnDeadline;
+        this.turnDeadline = turnDeadlineOrDefault(turnDeadline);
+    }
+
+    /**
+     * 설정이 없거나 빈 값이거나(기간으로 바뀌지 않아 null 로 들어온다) 0 이하이면 기본 마감을 쓴다. 마감이 없으면
+     * 턴마다 실패하고, 0 이하이면 마지막 턴이 늘 대체 일기로 끝난다 — 설정 실수가 그렇게 번지지 않게 한다.
+     */
+    static Duration turnDeadlineOrDefault(Duration configured) {
+        return configured != null && configured.isPositive() ? configured : DEFAULT_TURN_DEADLINE;
     }
 
     /**

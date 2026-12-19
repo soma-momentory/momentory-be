@@ -19,6 +19,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -26,6 +27,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
@@ -65,9 +67,9 @@ import tools.jackson.databind.json.JsonMapper;
         "JWT_SECRET=JZP9amP0y2bXk2LG9f9piS5jH3vK9B5w7qxgEriqMA4=",
         "JWT_REFRESH_EXPIRATION=30d",
         "KAKAO_APP_ID=123456789",
-        "gemini.api.read-timeout=5s",
-        "momentory.retrospect.turn-deadline=3s"
+        "gemini.api.read-timeout=5s"
 })
+@TestPropertySource(properties = "momentory.retrospect.turn-deadline=3s")
 @Testcontainers(disabledWithoutDocker = true)
 class RetrospectTurnBudgetIntegrationTest {
 
@@ -173,6 +175,29 @@ class RetrospectTurnBudgetIntegrationTest {
         assertThat(FAKE.roles()).containsExactly("G1", "G4");
         assertThat(diaryRepository.findByRetrospectId(id).orElseThrow().getOriginal())
                 .isEqualTo(String.join("\n", FakeGemini.SENTENCES));
+    }
+
+    /**
+     * 배포 설정이 환경 변수를 빈 값으로 넘기는 경우다({@code RETROSPECT_TURN_DEADLINE=}). 빈 값은 기간으로 바뀌지 않아
+     * null 로 들어온다.
+     */
+    @Nested
+    @TestPropertySource(properties = "momentory.retrospect.turn-deadline=")
+    class WhenTheDeadlineIsConfiguredEmpty {
+
+        @Test
+        @DisplayName("턴 마감 설정이 빈 값이어도 회고 턴은 기본 마감으로 정상 처리된다")
+        void aTurnIsHandledWithTheDefaultDeadline() throws Exception {
+            User user = userRepository.saveAndFlush(User.create());
+            long id = startSession(user);
+
+            mockMvc.perform(message(user, id, "{\"content\":\"이제 그만할래\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.done").value(true));
+
+            assertThat(FAKE.roles()).containsExactly("G1", "G4");
+            assertThat(calls("AI-G1", "no_budget") + calls("AI-G4", "no_budget")).isZero();
+        }
     }
 
     private double calls(String role, String outcome) {
