@@ -76,7 +76,7 @@ public class GeminiSituationEmbedder implements SituationEmbedder {
             return Optional.of(vector);
 
         } catch (Exception e) {
-            log.warn("Gemini 임베딩 실패: {}", e.toString());
+            log.warn("Gemini 임베딩 실패 error={}", e.getClass().getSimpleName());
             return Optional.empty();
         }
     }
