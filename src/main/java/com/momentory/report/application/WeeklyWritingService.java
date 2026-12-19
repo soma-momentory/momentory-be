@@ -120,7 +120,7 @@ class WeeklyWritingService {
                 WeeklyReportRules.checkedOkLine(draft.okLine())));
     }
 
-    /** 저장한 글을 돌려준다. 다른 쪽이 먼저 저장해 유일 제약에 걸렸으면 그 글을 다시 읽어 돌려준다 — 화면마다 표지가 같게. */
+    /** 저장한 글을 돌려준다. 같은 일기로 다른 쪽이 먼저 저장해 유일 제약에 걸렸으면 그 글을 돌려준다 — 화면마다 표지가 같게. */
     private WeeklyWriting save(WeeklyMaterials m, WeeklyWriting w, String digest) {
         try {
             transaction.executeWithoutResult(status -> {
@@ -132,9 +132,8 @@ class WeeklyWritingService {
             return w;
         } catch (DataIntegrityViolationException e) {
             log.info("weekly writing save skipped reason=concurrent weekStart={}", m.weekStart());
-            return repository.findByUserIdAndWeekStart(m.userId(), m.weekStart())
-                    .map(WeeklyWritingService::toWriting)
-                    .orElse(w);
+            // 같은 일기로 쓴 글일 때만 그 글을 돌려준다. 고치기 전 일기로 쓴 글이면 방금 쓴 글을 돌려준다.
+            return savedWith(m, digest).orElse(w);
         }
     }
 
