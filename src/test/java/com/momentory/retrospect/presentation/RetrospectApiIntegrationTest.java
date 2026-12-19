@@ -964,6 +964,58 @@ class RetrospectApiIntegrationTest {
         assertThat(jdbcTemplate.queryForObject("select count(*) from letters", Long.class)).isOne();
     }
 
+    @Test
+    @DisplayName("시작 길이 상한 — 닉네임 30자, 관심사 100자, 일정 100개, 일정 이름 255자까지 받는다")
+    void startAcceptsInputsAtLengthLimits() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+
+        mockMvc.perform(post("/api/v1/retrospect")
+                        .header(HttpHeaders.AUTHORIZATION, bearer(user))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(startBody(100, 255, 30, 100)))
+                .andExpect(status().isCreated());
+    }
+
+    @ParameterizedTest(name = "[{index}] 일정 {0}개, 이름 {1}자, 닉네임 {2}자, 관심사 {3}자")
+    @org.junit.jupiter.params.provider.CsvSource({ "101,1,1,1", "1,256,1,1", "1,1,31,1", "1,1,1,101" })
+    @DisplayName("시작 길이 상한 — 하나라도 넘으면 400 이고 세션을 만들지 않는다")
+    void startRejectsInputsOverLengthLimits(int schedules, int nameLength, int nicknameLength,
+            int interestLength) throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+
+        mockMvc.perform(post("/api/v1/retrospect")
+                        .header(HttpHeaders.AUTHORIZATION, bearer(user))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(startBody(schedules, nameLength, nicknameLength, interestLength)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+
+        assertThat(retrospectRepository.count()).isZero();
+    }
+
+    @Test
+    @DisplayName("턴 길이 상한 — 답변 4,000자는 받고 4,001자는 400 이며 대화에 쌓지 않는다")
+    void turnContentLengthLimit() throws Exception {
+        User user = userRepository.saveAndFlush(User.create());
+        long sessionId = startSession(user);
+
+        mockMvc.perform(message(user, sessionId, "{\"content\":\"" + "가".repeat(4001) + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        assertThat(retrospectRepository.findById(sessionId).orElseThrow().getStateJson())
+                .doesNotContain("가".repeat(4001));
+
+        mockMvc.perform(message(user, sessionId, "{\"content\":\"" + "가".repeat(4000) + "\"}"))
+                .andExpect(status().isOk());
+    }
+
+    private static String startBody(int schedules, int nameLength, int nicknameLength, int interestLength) {
+        String items = String.join(",", java.util.Collections.nCopies(schedules,
+                "{\"name\":\"" + "가".repeat(nameLength) + "\"}"));
+        return "{\"schedules\":[" + items + "],\"nickname\":\"" + "가".repeat(nicknameLength)
+                + "\",\"interest\":\"" + "가".repeat(interestLength) + "\"}";
+    }
+
     private List<String> safetyEvents(long retrospectId) {
         return jdbcTemplate.queryForList("select level from safety_events where retrospect_id = ? order by id",
                 String.class, retrospectId);
