@@ -14,6 +14,8 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
@@ -61,6 +63,8 @@ import com.momentory.user.infrastructure.UserRepository;
 @Service
 public class RetrospectService {
 
+    private static final Logger log = LoggerFactory.getLogger(RetrospectService.class);
+
     private record SessionKey(Long userId, Long retrospectId) {
     }
 
@@ -86,6 +90,7 @@ public class RetrospectService {
     private final Set<Long> strategyUserIds;
     private final boolean strategyAllUsers;
     private final Duration turnDeadline;
+    private final Duration turnLockWait;
 
     public RetrospectService(TransactionTemplate transactions, RetrospectEngine engine,
             RetrospectRepository retrospectRepository,
@@ -99,7 +104,8 @@ public class RetrospectService {
             @Value("${momentory.judge.user-ids:}") Set<Long> judgeUserIds,
             @Value("${momentory.strategy.user-ids:}") Set<Long> strategyUserIds,
             @Value("${momentory.strategy.all-users:false}") boolean strategyAllUsers,
-            @Value("${momentory.retrospect.turn-deadline:38s}") Duration turnDeadline) {
+            @Value("${momentory.retrospect.turn-deadline:38s}") Duration turnDeadline,
+            @Value("${momentory.retrospect.turn-lock-wait:10s}") Duration turnLockWait) {
         this.transactions = transactions;
         this.engine = engine;
         this.retrospectRepository = retrospectRepository;
@@ -120,6 +126,7 @@ public class RetrospectService {
         this.strategyUserIds = Set.copyOf(strategyUserIds);
         this.strategyAllUsers = strategyAllUsers;
         this.turnDeadline = turnDeadline;
+        this.turnLockWait = turnLockWait;
     }
 
     /**
@@ -208,7 +215,12 @@ public class RetrospectService {
                 if (engine.requiresImmediateGuidance(command)) {
                     return processTurn(queued, command, budget);
                 }
-                lock.lockInterruptibly();
+                // 앞 요청을 끝없이 기다리지 않는다. 기다린 시간도 이 턴의 예산에서 나가므로, 오래 기다린 뒤에 처리하면
+                // 앱이 먼저 끊은 요청을 서버만 처리하게 된다. 상한을 넘기면 아무것도 처리하지 않고 다시 보내게 한다.
+                if (!lock.tryLock(turnLockWait.toNanos(), TimeUnit.NANOSECONDS)) {
+                    log.warn("회고 턴 잠금 대기 상한 초과 retrospect={} waitMs={}", id, turnLockWait.toMillis());
+                    throw new StaleTurnException();
+                }
             }
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();

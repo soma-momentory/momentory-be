@@ -784,11 +784,12 @@ class RetrospectApiIntegrationTest {
     }
 
     private static void awaitLock(AtomicReference<Thread> queued) {
+        // 잠금 대기에 상한이 생겨 시간 제한이 있는 대기(tryLock)로 보인다.
         await().atMost(4, TimeUnit.SECONDS).until(() -> queued.get() != null
-                && queued.get().getState() == Thread.State.WAITING
+                && queued.get().getState() == Thread.State.TIMED_WAITING
                 && java.util.Arrays.stream(queued.get().getStackTrace()).anyMatch(frame ->
                         frame.getClassName().equals(java.util.concurrent.locks.ReentrantLock.class.getName())
-                                && frame.getMethodName().equals("lockInterruptibly")));
+                                && frame.getMethodName().equals("tryLock")));
     }
 
     @ParameterizedTest
