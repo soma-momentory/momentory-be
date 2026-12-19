@@ -14,6 +14,9 @@ spring:
   flyway:
     enabled: true
     clean-disabled: true
+    # db/callback에는 버전 없는 콜백(beforeEachMigrate.sql)만 둔다. db/migration에 두지 않는 이유: 홈서버 배포기가
+    # jar의 db/migration 파일 수와 이름(V숫자__이름.sql)을 검사해서, 다른 파일이 하나라도 있으면 릴리스를 거부한다.
+    locations: classpath:db/migration,classpath:db/callback
   datasource:
     hikari:
       data-source-properties:

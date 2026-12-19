@@ -2,6 +2,10 @@ package com.momentory.config;
 
 import com.zaxxer.hikari.HikariDataSource;
 import org.flywaydb.core.Flyway;
+import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.Resource;
+import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.flywaydb.core.api.FlywayException;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -10,6 +14,8 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -96,8 +102,30 @@ class MigrationLockTimeoutIntegrationTest {
         return dataSource;
     }
 
+    @Test
+    void migrationFolderHoldsOnlyVersionedFiles() throws IOException {
+        // 홈서버 배포기는 jar의 db/migration에 V숫자__이름.sql 말고 다른 파일이 있으면 릴리스를 거부한다.
+        // 콜백 같은 파일을 이 폴더에 넣으면 CI는 통과하고 배포에서 막힌다. 그 실수를 여기서 잡는다.
+        Resource[] files = new PathMatchingResourcePatternResolver().getResources("classpath:db/migration/*");
+        assertThat(files).isNotEmpty();
+        assertThat(files).allSatisfy(file ->
+                assertThat(file.getFilename()).matches("V[1-9][0-9]{0,5}__[A-Za-z0-9_]+\\.sql"));
+    }
+
+    /** 앱이 실제로 쓰는 위치. 설정에서 콜백 위치가 빠지면 첫 단언(기본 제한)이 실패한다. */
+    private static List<String> appLocations() {
+        try {
+            Object configured = new YamlPropertySourceLoader()
+                    .load("application", new ClassPathResource("application.yml")).get(0)
+                    .getProperty("spring.flyway.locations");
+            return List.of(String.valueOf(configured).split(","));
+        } catch (IOException exception) {
+            throw new UncheckedIOException(exception);
+        }
+    }
+
     private static Flyway flyway(String... extraLocations) {
-        List<String> locations = new ArrayList<>(List.of("classpath:db/migration"));
+        List<String> locations = new ArrayList<>(appLocations());
         locations.addAll(List.of(extraLocations));
         return Flyway.configure()
                 .dataSource(pool)
