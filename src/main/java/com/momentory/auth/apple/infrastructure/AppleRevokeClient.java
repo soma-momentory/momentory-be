@@ -28,6 +28,8 @@ import java.util.regex.Pattern;
  * <p>카카오 unlink({@code KakaoUnlinkClient})와 같은 자리이고 같은 규약을 따른다 —
  * <b>실패하면 던지고, 그래서 탈퇴가 실패한다.</b> 연결을 끊지 못했는데 계정만
  * 지우면 되돌릴 방법이 없다(계정이 사라진 뒤에는 어느 토큰으로 끊어야 하는지도 잃는다).
+ * 예외는 카카오와 같이 하나다 — <b>이미 끊긴 연결은 실패가 아니다</b>
+ * ({@code isRefreshTokenStillValid}).
  *
  * <h2>설정이 없을 때는 지나간다 — 그리고 시끄럽게 남긴다</h2>
  *
@@ -44,6 +46,7 @@ public class AppleRevokeClient {
     private static final Logger log = LoggerFactory.getLogger(AppleRevokeClient.class);
     private static final String TOKEN_TYPE_HINT = "refresh_token";
     private static final String REFRESH_TOKEN_GRANT_TYPE = "refresh_token";
+    private static final String INVALID_GRANT = "invalid_grant";
     private static final Pattern ERROR_CODE_PATTERN = Pattern.compile(
             "\\\"error\\\"\\s*:\\s*\\\"([a-z_]+)\\\""
     );
@@ -102,7 +105,9 @@ public class AppleRevokeClient {
         // /auth/revoke 는 이미 무효인 토큰에도 200 을 준다. 곧바로 revoke 만 호출하면
         // 실제 사용자 승인을 끊은 것과 아무 일도 하지 않은 것을 구분할 수 없다.
         // 먼저 /auth/token 으로 저장된 refresh token 이 지금 유효한지 증명한다.
-        validateRefreshToken(appleRefreshToken, clientSecret);
+        if (!isRefreshTokenStillValid(appleRefreshToken, clientSecret)) {
+            return;
+        }
 
         MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
         form.add("token", appleRefreshToken);
@@ -148,7 +153,15 @@ public class AppleRevokeClient {
         }
     }
 
-    private void validateRefreshToken(String appleRefreshToken, String clientSecret) {
+    /**
+     * @return 보관된 토큰이 이미 무효면 {@code false}. 사용자가 iPhone 설정에서 먼저
+     *         「Apple로 로그인 사용 중단」을 눌렀을 때다. <b>끊을 대상이 이미 없으므로
+     *         탈퇴를 막지 않는다</b> — 막으면 다시 눌러도 같은 답이 와서 탈퇴할 길이 없다.
+     *         카카오의 「이미 끊김」(-101)과 같은 자리다({@code KakaoUnlinkClient}).
+     *         400 이면서 {@code invalid_grant} 일 때만이고, 그 밖의 거절은 연결이 살아
+     *         있을 수 있으므로 던진다.
+     */
+    private boolean isRefreshTokenStillValid(String appleRefreshToken, String clientSecret) {
         MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
         form.add("grant_type", REFRESH_TOKEN_GRANT_TYPE);
         form.add("refresh_token", appleRefreshToken);
@@ -163,7 +176,14 @@ public class AppleRevokeClient {
                     .body(form)
                     .retrieve()
                     .toBodilessEntity();
+            return true;
         } catch (RestClientResponseException exception) {
+            if (exception.getStatusCode().value() == 400
+                    && INVALID_GRANT.equals(appleErrorCode(exception))) {
+                log.warn("애플 연결 해제를 건너뛴다 — 보관된 refresh token 이 이미 무효다. "
+                        + "reason=refresh_token_already_invalid apple_error=invalid_grant");
+                return false;
+            }
             log.warn(
                     "애플 refresh token 검증을 거절당했다. reason=apple_rejected status={} apple_error={}",
                     exception.getStatusCode().value(),
