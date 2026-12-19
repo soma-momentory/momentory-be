@@ -40,6 +40,7 @@ import org.testcontainers.utility.DockerImageName;
 
 import com.momentory.auth.token.application.AccessTokenIssuer;
 import com.momentory.diary.infrastructure.DiaryRepository;
+import com.momentory.report.domain.WeeklyReportRules;
 import com.momentory.report.infrastructure.WeeklyReportWritingRepository;
 import com.momentory.report.infrastructure.ai.GeminiWeeklyReportWriter;
 import com.momentory.restrecord.domain.RestContent;
@@ -274,6 +275,67 @@ class WeeklyReportV2ApiIntegrationTest {
     }
 
     @Test
+    @DisplayName("대화에 안내 문구가 남지 않았어도 그날 안전 기록이 있으면 위기 주다(편지와 같은 기준)")
+    void safetyRecordWithoutGuidanceMakesCrisisWeek() throws Exception {
+        // 「이어서 얘기하기」로 안내 문구가 지워진 대화다. 문구는 없고 안전 기록만 남았다.
+        seedDiary(retrospect("회사에서 하루 종일 정신이 없었다", Emotion.SAD, "야근"), Emotion.SAD, SUNDAY.plusDays(1));
+        seedDiary(retrospect("친구랑 오랜만에 한참 웃었다", Emotion.CALM, "친구와 저녁"), Emotion.CALM, SUNDAY.plusDays(4));
+        seedSafetyRecord(SUNDAY.plusDays(1));
+
+        open("2026-08-19").andExpect(status().isOk())
+                .andExpect(jsonPath("$.tone").value("CRISIS"))
+                .andExpect(jsonPath("$.coverLine").value(WeeklyReportRules.QUIET_COVER_LINE))
+                .andExpect(jsonPath("$.goodWords").doesNotExist())
+                // 안전 기록이 있는 날의 말은 꺼내지 않고, 그 뒤 날의 말은 그대로 둔다.
+                .andExpect(jsonPath("$.words.length()").value(1))
+                .andExpect(jsonPath("$.words[0].date").value("2026-08-20"))
+                .andExpect(jsonPath("$.helpResources.length()").value(safetyPolicy.resources().size()));
+        verify(writer, never()).write(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("직접 쓴 일기의 날도 그날 안전 기록이 있으면 위기 주다")
+    void writtenDiaryDayWithSafetyRecordIsCrisis() throws Exception {
+        seedWrittenDiary("오늘은 하루 종일 아무것도 손에 잡히지 않았다.", SUNDAY.plusDays(2));
+        seedSafetyRecord(SUNDAY.plusDays(2));
+
+        open("2026-08-19").andExpect(status().isOk())
+                .andExpect(jsonPath("$.tone").value("CRISIS"))
+                .andExpect(jsonPath("$.words.length()").value(0))
+                .andExpect(jsonPath("$.helpResources.length()").value(safetyPolicy.resources().size()));
+        verify(writer, never()).write(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("일기 날 뒤 같은 주에 남은 안전 기록도 편지처럼 그 일기 날을 위기로 본다")
+    void safetyRecordLaterInTheWeekMakesEarlierDiaryDayCrisis() throws Exception {
+        // 수요일 회고는 위기 안내에서 멈춰 일기가 없다. 월요일 일기의 편지는 이 기록 때문에 조용한 편지가 된다.
+        seedDiary(retrospect("친구랑 오랜만에 한참 웃었다", Emotion.CALM, "친구와 저녁"), Emotion.CALM, SUNDAY.plusDays(1));
+        seedSafetyRecord(SUNDAY.plusDays(3));
+
+        open("2026-08-19").andExpect(status().isOk())
+                .andExpect(jsonPath("$.tone").value("CRISIS"))
+                .andExpect(jsonPath("$.words.length()").value(0))
+                .andExpect(jsonPath("$.helpResources.length()").value(safetyPolicy.resources().size()));
+        verify(writer, never()).write(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("다른 주의 안전 기록은 이 주를 위기로 만들지 않는다")
+    void safetyRecordInOtherWeeksDoesNotMakeCrisisWeek() throws Exception {
+        seedDiary(retrospect("친구랑 오랜만에 한참 웃었다", Emotion.CALM, "친구와 저녁"), Emotion.CALM, SUNDAY.plusDays(1));
+        seedSafetyRecord(SUNDAY.minusDays(1));
+        seedSafetyRecord(SUNDAY.plusDays(7));
+
+        open("2026-08-19").andExpect(status().isOk())
+                .andExpect(jsonPath("$.tone").value("NORMAL"))
+                .andExpect(jsonPath("$.coverLine").value(DRAFT.coverLine()))
+                .andExpect(jsonPath("$.words.length()").value(1))
+                .andExpect(jsonPath("$.helpResources.length()").value(0));
+        verify(writer, times(1)).write(any(), any(), any(), any());
+    }
+
+    @Test
     @DisplayName("날짜 없이 열면 일기가 남은 가장 최근 주를 열고, 일기가 전혀 없으면 지난주를 비워서 준다")
     void opensLatestWrittenWeek() throws Exception {
         mockMvc.perform(authorized(get("/api/v2/reports/weekly"))).andExpect(status().isOk())
@@ -349,6 +411,24 @@ class WeeklyReportV2ApiIntegrationTest {
                 INSERT INTO diaries (user_id, retrospect_id, original, primary_emotion, emotions, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """, user.getId(), retrospect.getId(), "본문", emotion.name(), null, at, at);
+    }
+
+    /** 직접 쓴 일기 — 회고 없이 정오(KST)에 썼다. */
+    private void seedWrittenDiary(String original, LocalDate date) {
+        OffsetDateTime at = OffsetDateTime.ofInstant(Instant.parse(date + "T03:00:00Z"), ZoneOffset.UTC);
+        jdbcTemplate.update("""
+                INSERT INTO diaries (user_id, original, primary_emotion, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """, user.getId(), original, Emotion.SAD.name(), at, at);
+    }
+
+    /** 그날 저녁(KST 18시) 위기 안내가 나간 안전 기록 — 회고 턴이 남기는 것과 같은 줄이다. */
+    private void seedSafetyRecord(LocalDate date) {
+        Retrospect stopped = retrospectRepository.saveAndFlush(Retrospect.start(user.getId(),
+                RetrospectStatus.IN_PROGRESS, null, codec.serialize(new RetrospectState("stopped"))));
+        jdbcTemplate.update("insert into safety_events (user_id, retrospect_id, level, occurred_at) values (?, ?, 'RISK', ?)",
+                user.getId(), stopped.getId(),
+                OffsetDateTime.ofInstant(Instant.parse(date + "T09:00:00Z"), ZoneOffset.UTC));
     }
 
     private void seedRest(RestContent content, LocalDate date, boolean completed, RestMood mood) {
