@@ -230,6 +230,76 @@ class WardrobeApiIntegrationTest {
     }
 
     @Test
+    void concurrentPurchasesChargeOnceAndNeverOverdraw() throws Exception {
+        // 같은 아이템 여덟 건: 한 번만 차감한다.
+        User same = user();
+        jdbc.update("insert into tangerine_wallets (user_id, balance) values (?, 300)", same.getId());
+        var sameStatuses = concurrently(8, i -> () -> perform(same, post(BASE + "/items/hat-bucket/purchase")));
+        assertThat(sameStatuses).containsOnly(200);
+        assertThat(owned(same)).isEqualTo(1);
+        assertThat(balance(same)).isEqualTo(180);
+        assertThat(purchases(same)).isEqualTo(1);
+
+        // 잔액이 한 개 값뿐일 때 서로 다른 아이템 여덟 건: 하나만 사고 잔액은 음수가 되지 않는다.
+        User poor = user();
+        var items = jdbc.queryForList("""
+                select id from wardrobe_items where tier = 'TANGERINE' and on_sale and price = 200 order by id limit 8
+                """, String.class);
+        assertThat(items).hasSize(8);
+        jdbc.update("insert into tangerine_wallets (user_id, balance) values (?, 200)", poor.getId());
+        var poorStatuses = concurrently(8, i -> () -> perform(poor, post(BASE + "/items/" + items.get(i) + "/purchase")));
+        assertThat(poorStatuses).containsOnly(200, 409);
+        assertThat(poorStatuses).filteredOn(status -> status == 200).hasSize(1);
+        assertThat(owned(poor)).isEqualTo(1);
+        assertThat(balance(poor)).isZero();
+        assertThat(purchases(poor)).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentSettlementsRewardEachReasonOnce() throws Exception {
+        User user = user();
+        diaryRepository.saveAndFlush(Diary.write(user.getId(), "오늘은 산책을 했다", Emotion.PROUD));
+        assertThat(concurrently(8, i -> () -> perform(user, post(BASE + "/check-in")))).containsOnly(200);
+        assertThat(concurrently(8, i -> () -> perform(user, post(BASE + "/welcome")))).containsOnly(200);
+
+        assertThat(jdbc.queryForList("select reason from tangerine_transactions where user_id = ? order by reason",
+                String.class, user.getId())).containsExactly("CHECK_IN", "DIARY", "WELCOME");
+        Integer rewarded = jdbc.queryForObject("select sum(amount) from tangerine_transactions where user_id = ?",
+                Integer.class, user.getId());
+        assertThat(rewarded).isEqualTo(140); // 첫날 출석 10 + 일기 30 + 첫 선물 100
+        assertThat(balance(user)).isEqualTo(rewarded);
+    }
+
+    /** 여덟 요청을 한꺼번에 출발시키고 상태 코드를 모은다. */
+    private java.util.List<Integer> concurrently(int count, java.util.function.IntFunction<java.util.concurrent.Callable<ResultActions>> request)
+            throws Exception {
+        try (var workers = java.util.concurrent.Executors.newFixedThreadPool(count)) {
+            var ready = new java.util.concurrent.CountDownLatch(count);
+            var futures = new java.util.ArrayList<java.util.concurrent.Future<Integer>>();
+            for (int i = 0; i < count; i++) {
+                int index = i;
+                futures.add(workers.submit(() -> {
+                    ready.countDown();
+                    if (!ready.await(10, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("not ready");
+                    return request.apply(index).call().andReturn().getResponse().getStatus();
+                }));
+            }
+            var statuses = new java.util.ArrayList<Integer>();
+            for (var future : futures) statuses.add(future.get(30, java.util.concurrent.TimeUnit.SECONDS));
+            return statuses;
+        }
+    }
+
+    private int balance(User user) {
+        return jdbc.queryForObject("select balance from tangerine_wallets where user_id = ?", Integer.class, user.getId());
+    }
+
+    private long purchases(User user) {
+        return jdbc.queryForObject("select count(*) from tangerine_transactions where user_id = ? and reason = 'PURCHASE'",
+                Long.class, user.getId());
+    }
+
+    @Test
     void requiresLogin() throws Exception {
         mockMvc.perform(get(BASE)).andExpect(status().isUnauthorized());
     }

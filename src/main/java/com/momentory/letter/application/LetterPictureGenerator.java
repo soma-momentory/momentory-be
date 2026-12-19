@@ -1,6 +1,8 @@
 package com.momentory.letter.application;
 
+import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -32,6 +34,11 @@ import tools.jackson.databind.ObjectMapper;
 public class LetterPictureGenerator {
 
     static final String PROMPT_VERSION = "picture-v1";
+    /**
+     * 이보다 오래 GENERATING 이면 끊긴 것으로 보고 한 번 더 들어간다. 한 장의 최악은 장면 나누기(연결 3초, 읽기 40초)와
+     * 그리기(연결 3초, 읽기 60초)에 JPEG 변환을 더한 2분 안쪽이라, 살아 있는 그리기를 가로채지 않게 넉넉히 잡는다.
+     */
+    static final Duration STUCK_AFTER = Duration.ofMinutes(5);
 
     private final LetterRepository letterRepository;
     private final LetterPictureRepository pictureRepository;
@@ -69,7 +76,8 @@ public class LetterPictureGenerator {
         if (!eligible(letter)) {
             return;
         }
-        if (pictureRepository.claim(letter.getId(), PROMPT_VERSION, Instant.now()) == 0) {
+        Instant claimedAt = Instant.now().truncatedTo(ChronoUnit.MICROS); // timestamptz 정밀도와 맞춘다
+        if (pictureRepository.claim(letter.getId(), PROMPT_VERSION, claimedAt, claimedAt.minus(STUCK_AFTER)) == 0) {
             return; // 이미 들어간 편지 — 다 그렸거나 실패했거나 그리는 중이다.
         }
         long startedAt = System.nanoTime();
@@ -86,13 +94,18 @@ public class LetterPictureGenerator {
             Optional<byte[]> jpeg = plan.flatMap(p -> drawer.draw(letter.getId(), p))
                     .flatMap(drawn -> images.toJpeg(drawn.bytes()));
             if (jpeg.isPresent()) {
-                save(letter.getId(), jpeg.get(), scenes);
+                save(letter.getId(), claimedAt, jpeg.get(), scenes);
                 result = "ready";
+            } else if (Thread.currentThread().isInterrupted()) {
+                // 배포 때 실행기가 끊었다. 그리기 실패가 아니므로 FAILED 로 닫지 않고 GENERATING 으로 둬 시작 복구가 다시 그리게 한다.
+                result = "interrupted";
             } else {
-                fail(letter.getId(), scenes);
+                fail(letter.getId(), claimedAt, scenes);
             }
         } catch (RuntimeException e) {
-            fail(letter.getId(), scenes);
+            if (!Thread.currentThread().isInterrupted()) {
+                fail(letter.getId(), claimedAt, scenes);
+            }
             throw e;
         } finally {
             meters.counter("letter.picture.generate", "result", result).increment();
@@ -105,14 +118,20 @@ public class LetterPictureGenerator {
         return properties.allows(letter.getUserId()) && letter.allowsPicture();
     }
 
-    private void save(Long letterId, byte[] jpeg, String scenes) {
-        transaction.executeWithoutResult(s -> pictureRepository.findById(letterId).ifPresent(p -> p.complete(jpeg,
-                LetterPictureImages.JPEG, scenes, planner.model(), drawer.model(), Instant.now())));
+    /**
+     * 내가 들어간 시도일 때만 쓴다. 끊긴 줄 알고 다른 쪽이 다시 들어갔다면(started_at 이 바뀜) 늦게 끝난 쪽은 쓰지 않는다 —
+     * 같은 그림을 두 번 그려도 행에는 한 쪽 결과만 남는다.
+     */
+    private void save(Long letterId, Instant claimedAt, byte[] jpeg, String scenes) {
+        transaction.executeWithoutResult(s -> pictureRepository.findById(letterId)
+                .filter(p -> claimedAt.equals(p.getStartedAt()))
+                .ifPresent(p -> p.complete(jpeg, LetterPictureImages.JPEG, scenes, planner.model(), drawer.model(),
+                        Instant.now())));
     }
 
-    private void fail(Long letterId, String scenes) {
+    private void fail(Long letterId, Instant claimedAt, String scenes) {
         transaction.executeWithoutResult(s -> pictureRepository.findById(letterId)
-                .filter(p -> !p.isReady())
+                .filter(p -> !p.isReady() && claimedAt.equals(p.getStartedAt()))
                 .ifPresent(p -> p.fail(scenes, Instant.now())));
     }
 }
