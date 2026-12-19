@@ -2,8 +2,10 @@ package com.momentory.retrospect.presentation;
 
 import com.momentory.retrospect.domain.Emotion;
 import com.momentory.retrospect.domain.ScheduleItem;
+import com.momentory.schedule.domain.Schedule;
 
 import io.swagger.v3.oas.annotations.media.Schema;
+import jakarta.validation.constraints.Size;
 
 /**
  * 시작 요청의 일정 하나.
@@ -18,7 +20,9 @@ import io.swagger.v3.oas.annotations.media.Schema;
  */
 public record ScheduleItemRequest(
         @Schema(description = "schedules 테이블 일정 id(자유 입력이면 생략)", example = "42") Long id,
-        @Schema(description = "일정 이름", example = "면접 스터디") String name,
+        // 저장된 일정 제목(schedules.title, 최대 255자)을 그대로 돌려보내므로 같은 상한을 쓴다.
+        @Schema(description = "일정 이름", example = "면접 스터디", maxLength = Schedule.TITLE_MAX_LENGTH)
+        @Size(max = Schedule.TITLE_MAX_LENGTH, message = "일정 이름은 최대 255자입니다.") String name,
         @Schema(description = "이 일정에 연결된 감정 키(선택)", example = "anxious") String emotion,
         @Schema(description = "오늘 이 일정을 마쳤는지(선택, 기본 false)", example = "true")
         Boolean completed) {
