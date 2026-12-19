@@ -2,10 +2,13 @@ package com.momentory.retrospect.infrastructure.ai;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import org.springframework.stereotype.Component;
 
@@ -59,10 +62,12 @@ public class GeminiEmotionExtractor implements EmotionExtractor {
         if (raw == null) {
             return EmotionExtraction.empty();
         }
-        List<ExtractedEvent> all = toEvents(raw.events());
-        Set<Integer> allIds = all.stream().map(ExtractedEvent::id).collect(Collectors.toSet());
-        List<ExtractedEvent> events = pickForDiary(all, toEmotions(raw.emotions(), allIds));
-        Set<Integer> eventIds = events.stream().map(ExtractedEvent::id).collect(Collectors.toSet());
+        // 모델이 준 사건 번호 → 저장할 사건 번호. 감정이 가리키는 번호도 이 표로 옮긴다.
+        Map<Integer, Integer> eventIds = new HashMap<>();
+        List<ExtractedEvent> all = toEvents(raw.events(), eventIds);
+        List<ExtractedEvent> events = pickForDiary(all, toEmotions(raw.emotions(), eventIds));
+        // 일기에 담지 않는 사건을 가리키던 감정은 사건 없는 감정으로 남긴다.
+        eventIds.values().retainAll(events.stream().map(ExtractedEvent::id).collect(Collectors.toSet()));
         return new EmotionExtraction(events, toEmotions(raw.emotions(), eventIds),
                 Emotion.fromKey(raw.inferredEmotion()).orElse(null));
     }
@@ -82,23 +87,34 @@ public class GeminiEmotionExtractor implements EmotionExtractor {
         return events.stream().filter(picked::contains).toList();
     }
 
-    private static List<ExtractedEvent> toEvents(List<GeminiEvent> raw) {
+    /**
+     * 사건 번호는 모델이 매긴다. 1부터 순서대로 매기라고 부탁하지만 응답 스키마가 강제하지는 못해서, 번호가 1보다
+     * 작거나 겹치거나 건너뛴 채로 올 수 있다. 그대로 저장하면 일기를 읽을 때 번호 검사에 걸려 그 사용자의 일기
+     * 조회가 통째로 실패한다. 그래서 순서가 어긋난 출력은 여기서 1부터 다시 매기고, 옛 번호가 어느 새 번호가
+     * 됐는지를 {@code eventIds} 에 적는다. 1부터 순서대로 온 출력은 번호를 건드리지 않는다.
+     */
+    private static List<ExtractedEvent> toEvents(List<GeminiEvent> raw, Map<Integer, Integer> eventIds) {
         if (raw == null) {
             return List.of();
         }
+        List<GeminiEvent> given = raw.stream().filter(Objects::nonNull).toList();
+        boolean numberedInOrder = IntStream.range(0, given.size())
+                .allMatch(i -> Integer.valueOf(i + 1).equals(given.get(i).id()));
         List<ExtractedEvent> events = new ArrayList<>();
-        for (GeminiEvent e : raw) {
-            if (e == null || e.summary() == null || e.summary().isBlank()) {
+        for (GeminiEvent e : given) {
+            if (e.summary() == null || e.summary().isBlank()) {
                 continue;
             }
-            // id 가 없으면 순서대로 매긴다 — eventId 참조가 끊기지 않도록.
-            int id = e.id() == null ? events.size() + 1 : e.id();
+            // 순서대로 온 번호는 그대로 쓴다(요약이 비어 빠진 사건의 번호도 메우지 않는다). 아니면 남는 순서대로 매긴다.
+            int id = numberedInOrder ? e.id() : events.size() + 1;
+            // 번호가 없던 사건은 순서 번호로 찾게 하고, 겹친 번호는 먼저 나온 사건이 갖는다.
+            eventIds.putIfAbsent(e.id() == null ? id : e.id(), id);
             events.add(new ExtractedEvent(id, e.label(), e.summary(), e.evidence()));
         }
         return events;
     }
 
-    private static List<ExtractedEmotion> toEmotions(List<GeminiEmotion> raw, Set<Integer> eventIds) {
+    private static List<ExtractedEmotion> toEmotions(List<GeminiEmotion> raw, Map<Integer, Integer> eventIds) {
         if (raw == null) {
             return List.of();
         }
@@ -113,7 +129,8 @@ public class GeminiEmotionExtractor implements EmotionExtractor {
             if (normalized == null) {
                 continue;
             }
-            Integer eventId = eventIds.contains(e.eventId()) ? e.eventId() : null;
+            // 대응하는 사건이 없는 번호(모델이 지어낸 번호, 일기에 담지 않는 사건)는 사건 없는 감정이 된다.
+            Integer eventId = eventIds.get(e.eventId());
             emotions.add(new ExtractedEmotion(
                     eventId,
                     e.raw(),
