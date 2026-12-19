@@ -37,4 +37,12 @@ public record EmotionExtraction(List<ExtractedEvent> events, List<ExtractedEmoti
     public static EmotionExtraction empty() {
         return EMPTY;
     }
+
+    /**
+     * 추출이 실패해 받은 빈 결과인가. 대화에 뽑을 것이 없어서 빈 결과(성공)와 값은 같으므로, 실패를 알리는
+     * {@link #empty()} 그 인스턴스인지로 가른다.
+     */
+    public boolean failed() {
+        return this == EMPTY;
+    }
 }

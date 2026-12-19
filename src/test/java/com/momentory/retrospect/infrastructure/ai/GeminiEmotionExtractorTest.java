@@ -78,6 +78,30 @@ class GeminiEmotionExtractorTest {
     }
 
     @Test
+    @DisplayName("회고의 마지막 턴에서는 뒤에 남은 일기 쓰기 몫을 남기고 턴 예산 안에서 부른다")
+    void usesTheTurnBudgetAndLeavesAShareForTheDiaryWriter() {
+        RetrospectState state = state();
+        var budget = com.momentory.retrospect.domain.TurnBudget.startingNow(java.time.Duration.ofSeconds(38));
+        state.turnBudget(budget);
+        when(llm.generateWithin(eq(budget), eq(2), any(), eq(GeminiExtraction.class)))
+                .thenReturn(Optional.of(new GeminiExtraction(
+                        List.of(new GeminiEvent(1, "발표", "발표에서 말이 막힘", List.of(1))), List.of(), null)));
+
+        assertThat(extractor.extract(state).events()).hasSize(1);
+        org.mockito.Mockito.verify(llm, org.mockito.Mockito.never()).generate(any(), any());
+    }
+
+    @Test
+    @DisplayName("추출 실패는 뽑을 것이 없던 빈 결과와 구분된다")
+    void aFailedExtractionIsToldApartFromAnEmptyOne() {
+        when(llm.generate(any(), eq(GeminiExtraction.class))).thenReturn(Optional.empty());
+        assertThat(extractor.extract(state()).failed()).isTrue();
+
+        respond(new GeminiExtraction(List.of(), List.of(), null));
+        assertThat(extractor.extract(state()).failed()).isFalse();
+    }
+
+    @Test
     @DisplayName("사건·감정을 도메인 타입으로 매핑한다")
     void mapsToDomainTypes() {
         respond(new GeminiExtraction(
@@ -109,6 +133,75 @@ class GeminiEmotionExtractorTest {
 
         assertThat(result.emotions().get(0).eventId()).isNull();
         assertThat(result.emotions().get(0).normalized()).isEqualTo(Emotion.ANXIOUS);
+    }
+
+    @Test
+    @DisplayName("모델이 사건 번호를 겹치게 주면 1부터 다시 매기고, 겹친 번호를 가리키던 감정은 먼저 나온 사건에 붙인다")
+    void renumbersDuplicateEventIds() {
+        respond(new GeminiExtraction(
+                List.of(new GeminiEvent(1, "발표", "발표에서 말이 막힘", List.of(1)),
+                        new GeminiEvent(1, "다툼", "친구와 다툼", List.of(2))),
+                List.of(new GeminiEmotion(1, "떨렸어", "anxious", 2, "during", "떨렸어", List.of(1))),
+                null));
+
+        EmotionExtraction result = extractor.extract(state());
+
+        assertThat(result.events()).extracting("id").containsExactly(1, 2);
+        assertThat(result.events()).extracting("summary").containsExactly("발표에서 말이 막힘", "친구와 다툼");
+        assertThat(result.emotions()).extracting("eventId").containsExactly(1);
+    }
+
+    @Test
+    @DisplayName("모델이 사건 번호를 0이나 음수로 주면 1부터 다시 매기고, 감정이 가리키는 번호도 함께 옮긴다")
+    void renumbersZeroAndNegativeEventIds() {
+        respond(new GeminiExtraction(
+                List.of(new GeminiEvent(0, "발표", "발표에서 말이 막힘", List.of(1)),
+                        new GeminiEvent(-3, "다툼", "친구와 다툼", List.of(2))),
+                List.of(new GeminiEmotion(-3, "서운했어", "sad", 2, "after", "서운했어", List.of(2)),
+                        new GeminiEmotion(0, "떨렸어", "anxious", 2, "during", "떨렸어", List.of(1)),
+                        new GeminiEmotion(1, "개운했어", "calm", 1, "after", "개운했어", List.of(1))),
+                null));
+
+        EmotionExtraction result = extractor.extract(state());
+
+        assertThat(result.events()).extracting("id").containsExactly(1, 2);
+        // 0번은 1번으로, -3번은 2번으로 옮겨 간다. 모델이 준 적 없는 1번을 가리킨 감정은 사건 없이 남는다.
+        assertThat(result.emotions()).extracting("eventId").containsExactly(2, 1, null);
+    }
+
+    @Test
+    @DisplayName("모델이 사건 번호를 건너뛰면 1부터 다시 매기고, 없는 번호를 가리킨 감정은 사건 없이 남긴다")
+    void renumbersSkippedEventIds() {
+        respond(new GeminiExtraction(
+                List.of(new GeminiEvent(1, "발표", "발표에서 말이 막힘", List.of(1)),
+                        new GeminiEvent(3, "다툼", "친구와 다툼", List.of(2))),
+                List.of(new GeminiEmotion(3, "서운했어", "sad", 2, "after", "서운했어", List.of(2)),
+                        new GeminiEmotion(2, "떨렸어", "anxious", 2, "during", "떨렸어", List.of(1))),
+                null));
+
+        EmotionExtraction result = extractor.extract(state());
+
+        assertThat(result.events()).extracting("id").containsExactly(1, 2);
+        assertThat(result.emotions()).extracting("eventId").containsExactly(2, null);
+    }
+
+    @Test
+    @DisplayName("모델이 1부터 순서대로 매긴 번호는 그대로 둔다 — 요약이 비어 빠진 사건의 번호도 메우지 않는다")
+    void keepsEventIdsTheModelNumberedInOrder() {
+        respond(new GeminiExtraction(
+                List.of(new GeminiEvent(1, "발표", "발표에서 말이 막힘", List.of(1)),
+                        new GeminiEvent(2, "빈 사건", "  ", List.of(2)),
+                        new GeminiEvent(3, "다툼", "친구와 다툼", List.of(3))),
+                List.of(new GeminiEmotion(3, "서운했어", "sad", 2, "after", "서운했어", List.of(3)),
+                        new GeminiEmotion(2, "떨렸어", "anxious", 2, "during", "떨렸어", List.of(2))),
+                null));
+
+        EmotionExtraction result = extractor.extract(state());
+
+        assertThat(result.events()).isEqualTo(List.of(
+                new com.momentory.retrospect.domain.ExtractedEvent(1, "발표", "발표에서 말이 막힘", List.of(1)),
+                new com.momentory.retrospect.domain.ExtractedEvent(3, "다툼", "친구와 다툼", List.of(3))));
+        assertThat(result.emotions()).extracting("eventId").containsExactly(3, null);
     }
 
     @Test
