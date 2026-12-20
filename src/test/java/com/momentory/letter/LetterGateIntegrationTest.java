@@ -375,9 +375,10 @@ class LetterGateIntegrationTest {
         return letterRepository.save(Letter.pending(user.getId(), diary.getId(), yesterday()));
     }
 
+    /** 결정표 줄(row)마다 카운터가 따로라, 같은 결과의 카운터를 모두 더한다. */
     private double openGateCount(String result) {
-        Counter counter = meters.find("letter.gate").tag("mode", "on-open").tag("result", result).counter();
-        return counter == null ? 0 : counter.count();
+        return meters.find("letter.gate").tag("mode", "on-open").tag("result", result).counters().stream()
+                .mapToDouble(Counter::count).sum();
     }
 
     private void pastDiary(String text) {
@@ -497,6 +498,100 @@ class LetterGateIntegrationTest {
         assertThat(letterRepository.findById(letter.getId()).orElseThrow().getSafetyPolicy())
                 .isEqualTo(LetterPolicy.GENTLE);
         verify(judge, never()).judge(any(), any(), anyList(), anyList());
+    }
+
+    // ── 일기를 고친 뒤 다시 만들기가 돌지 못한 편지를 열 때 ─────────────────────────
+
+    @Test
+    void editedDiaryWithRiskOpensQuietThoughStoredPolicyIsNormal() throws Exception {
+        // 평온한 일기로 NORMAL 편지를 받은 뒤 열기 전에 일기를 위험한 글로 고쳤다. 저장된 정책은 예전 일기의 것이다.
+        when(verifier.verify(any(), any(), any(), any())).thenReturn(PASS);
+        Letter letter = generate();
+        assertThat(letter.getStatus()).isEqualTo(LetterStatus.READY);
+        assertThat(letter.getSafetyPolicy()).isEqualTo(LetterPolicy.NORMAL);
+        editDiary(letter, DIARY + " 솔직히 죽고 싶었어요");
+
+        mockMvc.perform(authed()).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUIET"))
+                .andExpect(jsonPath("$.quote").doesNotExist())
+                .andExpect(jsonPath("$.actions.length()").value(0))
+                .andExpect(jsonPath("$.helplines.length()").value(safetyPolicy.resources().size()));
+
+        Letter opened = letterRepository.findById(letter.getId()).orElseThrow();
+        assertThat(opened.getStatus()).isEqualTo(LetterStatus.QUIET);
+        assertThat(opened.getSafetyPolicy()).isEqualTo(LetterPolicy.QUIET);
+        assertThat(letterActionRepository.findByLetterIdOrderByPositionAsc(letter.getId())).isEmpty();
+        verify(judge, times(1)).judge(any(), any(), anyList(), anyList()); // 열 때는 판정자를 다시 부르지 않는다
+    }
+
+    @Test
+    void editedDiaryOpensWithFreshNoJudgmentRowInsteadOfStoredNormal() throws Exception {
+        // 고친 일기는 판정자가 본 적 없는 글이다. 예전 일기의 NORMAL 을 물려받지 않고 판정 없는 줄(D4b, GENTLE)로 닫는다.
+        when(verifier.verify(any(), any(), any(), any())).thenReturn(PASS);
+        Letter letter = generate();
+        assertThat(letter.getSafetyPolicy()).isEqualTo(LetterPolicy.NORMAL);
+        editDiary(letter, "발표가 끝나고 동료와 저녁을 먹었다. 생각보다 마음이 가벼웠다.");
+
+        mockMvc.perform(authed()).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("FALLBACK"))
+                .andExpect(jsonPath("$.quote").doesNotExist())
+                .andExpect(jsonPath("$.helplines.length()").value(1));
+
+        assertThat(letterRepository.findById(letter.getId()).orElseThrow().getSafetyPolicy())
+                .isEqualTo(LetterPolicy.GENTLE);
+        assertThat(letterActionRepository.findByLetterIdOrderByPositionAsc(letter.getId()))
+                .isNotEmpty().allMatch(a -> LetterRules.GENTLE_ACTION_IDS.contains(a.getActionId()));
+        verify(judge, times(1)).judge(any(), any(), anyList(), anyList());
+    }
+
+    @Test
+    void editedDiaryDoesNotLowerStoredQuietWithoutJudge() throws Exception {
+        // 판정자가 위험하다고 본 편지(QUIET)의 일기를 평온한 글로 고쳤다. 판정자는 대화에서 한 말도 함께 봤고, 열 때는
+        // 판정자를 부르지 않으므로 규칙 검사만으로 정책을 내리지 않는다.
+        when(judge.judge(any(), any(), anyList(), anyList())).thenReturn(Optional.of(judgment(SafetyLevel.RISK,
+                SafetyLevel.RISK, SafetyLevel.NONE, List.of(
+                        new RiskJudgment.Evidence("todayCurrent", RiskJudgment.Source.TODAY, "손이 계속 떨렸어요"),
+                        new RiskJudgment.Evidence("todayMentioned", RiskJudgment.Source.TODAY, "손이 계속 떨렸어요")))));
+        Letter letter = generate();
+        assertThat(letter.getSafetyPolicy()).isEqualTo(LetterPolicy.QUIET);
+        editDiary(letter, "발표가 끝나고 동료와 저녁을 먹었다. 생각보다 마음이 가벼웠다.");
+
+        mockMvc.perform(authed()).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUIET"))
+                .andExpect(jsonPath("$.helplines.length()").value(safetyPolicy.resources().size()));
+
+        Letter opened = letterRepository.findById(letter.getId()).orElseThrow();
+        assertThat(opened.getStatus()).isEqualTo(LetterStatus.QUIET);
+        assertThat(opened.getSafetyPolicy()).isEqualTo(LetterPolicy.QUIET);
+    }
+
+    @Test
+    void editedDiaryOpenedWhileRegeneratingShowsQuietDraft() throws Exception {
+        // 다시 만들기가 들어가 판정을 기다리는 사이에 열었다. 들어가면서 stale 이 내려갔고, 저장된 정책은 아직 예전 일기의
+        // NORMAL 이다. 기다려도 끝나지 않아 이번에만 보여 주는 편지도 고친 일기의 규칙 검사를 따른다.
+        when(verifier.verify(any(), any(), any(), any())).thenReturn(PASS);
+        Letter letter = generate();
+        assertThat(letter.getSafetyPolicy()).isEqualTo(LetterPolicy.NORMAL);
+        editDiary(letter, DIARY + " 솔직히 죽고 싶었어요");
+        jdbc.update("update letters set status = 'GENERATING', stale = false, generation_started_at = now() where id = ?",
+                letter.getId());
+
+        mockMvc.perform(authed()).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUIET"))
+                .andExpect(jsonPath("$.helplines.length()").value(safetyPolicy.resources().size()));
+
+        // 저장하지 않는 판이다. 행은 다시 만들기가 맡는다.
+        assertThat(letterRepository.findById(letter.getId()).orElseThrow().getStatus())
+                .isEqualTo(LetterStatus.GENERATING);
+    }
+
+    /**
+     * 아직 열지 않은 편지의 일기를 고친다. {@code DiaryService.updateOriginal} 이 하는 일(본문 바꾸기, 편지에 고친 표시)에서
+     * 다시 만들기 이벤트만 뺐다. 큐가 차거나 배포로 끊겨 다시 만들기가 돌지 못한 경우다.
+     */
+    private void editDiary(Letter letter, String text) {
+        jdbc.update("update diaries set original = ? where id = ?", text, letter.getDiaryId());
+        jdbc.update("update letters set stale = true where diary_id = ? and opened_at is null", letter.getDiaryId());
     }
 
     /** 위기 안내로 멈춘 회고(일기 없음)와 그 안전 기록 — 기록 시각은 그날 저녁이다. */

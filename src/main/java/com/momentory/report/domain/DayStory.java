@@ -14,7 +14,7 @@ import com.momentory.retrospect.domain.Emotion;
  *                    쓰지 않는다
  * @param quoteLabel  그 문장 위에 붙는 이름 — 편지에서 고른 일 또는 사건 이름(없으면 null)
  * @param fromLetter  그 문장이 편지에서 고른 일에 대한 답인가
- * @param crisis      그 회고에서 위기 안내가 나왔는가
+ * @param crisis      그 회고에서 위기 안내가 나왔거나, 그날 이후 이 주 안에 안전 기록이 남았는가(편지와 같은 기준)
  * @param scheduleId  회고가 고른 일정(없으면 null)
  * @param diary       일기 본문 — AI 글의 재료로만 쓰고 응답에 싣지 않는다
  * @param userWords   사용자가 한 말 — AI 글의 재료로만 쓰고 응답에 싣지 않는다
