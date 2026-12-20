@@ -14,6 +14,13 @@ spring:
   flyway:
     enabled: true
     clean-disabled: true
+  datasource:
+    hikari:
+      data-source-properties:
+        # PostgreSQL이 오류에 붙여 보내는 상세(유일 제약 위반의 키 값, CHECK와 NOT NULL 위반의 행 전체)를
+        # 예외 문장에서 뺀다. Hibernate와 기본 오류 로그가 그 문장을 그대로 남기므로, 켜 두면 소셜 ID나
+        # 일기와 편지 본문이 로그에 들어갈 수 있다. 제약 이름과 SQLSTATE는 그대로 남는다.
+        logServerErrorDetail: false
 
 app:
   time-zone: Asia/Seoul

@@ -2,6 +2,8 @@ package com.momentory.user.withdrawal.presentation;
 
 import com.momentory.auth.kakao.infrastructure.KakaoApiErrorCode;
 import com.momentory.auth.kakao.infrastructure.KakaoApiException;
+import com.momentory.auth.apple.infrastructure.AppleAuthProperties;
+import com.momentory.auth.apple.infrastructure.AppleClientSecretGenerator;
 import com.momentory.auth.apple.infrastructure.AppleRevokeClient;
 import com.momentory.auth.kakao.infrastructure.KakaoUnlinkClient;
 import com.momentory.auth.token.application.AccessTokenIssuer;
@@ -11,6 +13,9 @@ import com.momentory.auth.token.infrastructure.RefreshTokenRepository;
 import com.momentory.user.domain.User;
 import com.momentory.user.infrastructure.UserRepository;
 import com.momentory.user.withdrawal.application.UserDeletionService;
+import io.micrometer.observation.ObservationRegistry;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -33,12 +38,18 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
+import java.security.KeyPairGenerator;
+import java.security.spec.ECGenParameterSpec;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
@@ -305,6 +316,94 @@ class UserWithdrawalControllerIntegrationTest {
 
         // 연결을 못 끊었으면 계정도 남아야 한다 — 지워 버리면 되돌릴 방법이 없다
         assertThat(count("users", target.fixture().userId())).isEqualTo(1);
+    }
+
+    @Test
+    void withdrawsAppleUserWhoseStoredRefreshTokenIsAlreadyInvalid() throws Exception {
+        AppleFixture target = createAppleUserFixture("apple-invalid-grant");
+        UserFixture other = createUserFixture("apple-invalid-grant-other");
+        String accessToken = accessTokenIssuer.issueAccessToken(
+                target.fixture().userId(), target.fixture().user().getRole());
+
+        try (MockWebServer apple = new MockWebServer()) {
+            // 사용자가 iPhone 설정에서 먼저 연결을 끊은 경우다. Apple 은 토큰 검증에 invalid_grant 로 답한다
+            apple.enqueue(appleError(400, "invalid_grant"));
+            delegateRevokeToRealClient(apple);
+
+            mockMvc.perform(delete("/api/v1/users/me")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + accessToken))
+                    .andExpect(status().isNoContent())
+                    .andExpect(content().string(""));
+
+            // 검증 한 번뿐이다. 끊을 것이 없으므로 /auth/revoke 는 부르지 않는다
+            assertThat(apple.getRequestCount()).isEqualTo(1);
+            assertThat(apple.takeRequest().getPath()).isEqualTo("/auth/token");
+        }
+
+        assertThat(count("users", target.fixture().userId())).isZero();
+        for (String table : USER_OWNED_TABLES) {
+            assertThat(count(table, target.fixture().userId())).as(table + " target rows").isZero();
+            assertThat(count(table, other.userId())).as(table + " other rows").isEqualTo(1);
+        }
+    }
+
+    @Test
+    void keepsAppleUserWhenTokenValidationIsRejectedForAnotherReason() throws Exception {
+        AppleFixture target = createAppleUserFixture("apple-invalid-client");
+        String accessToken = accessTokenIssuer.issueAccessToken(
+                target.fixture().userId(), target.fixture().user().getRole());
+
+        try (MockWebServer apple = new MockWebServer()) {
+            apple.enqueue(appleError(400, "invalid_client"));
+            delegateRevokeToRealClient(apple);
+
+            mockMvc.perform(delete("/api/v1/users/me")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + accessToken))
+                    .andExpect(status().isBadGateway())
+                    .andExpect(jsonPath("$.code").value("APPLE_API_RESPONSE_ERROR"));
+        }
+
+        assertThat(count("users", target.fixture().userId())).isEqualTo(1);
+        for (String table : USER_OWNED_TABLES) {
+            assertThat(count(table, target.fixture().userId())).as(table).isEqualTo(1);
+        }
+    }
+
+    /**
+     * 이 클래스의 {@code AppleRevokeClient} 는 대역이다. 응답 해석까지 탈퇴 경로에 넣어 보려고,
+     * 가짜 Apple 서버를 보는 진짜 클라이언트로 호출을 넘긴다.
+     */
+    private void delegateRevokeToRealClient(MockWebServer apple) throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
+        generator.initialize(new ECGenParameterSpec("secp256r1"));
+        String pem = "-----BEGIN PRIVATE KEY-----\n"
+                + Base64.getMimeEncoder().encodeToString(generator.generateKeyPair().getPrivate().getEncoded())
+                + "\n-----END PRIVATE KEY-----\n";
+        AppleAuthProperties properties = new AppleAuthProperties(
+                "https://appleid.apple.com/auth/keys",
+                "https://appleid.apple.com",
+                "kr.momentory.app",
+                Duration.ofSeconds(2),
+                Duration.ofSeconds(2),
+                "TEAM123456",
+                "KEY7890123",
+                pem,
+                apple.url("/auth/token").toString(),
+                apple.url("/auth/revoke").toString()
+        );
+        AppleRevokeClient realClient = new AppleRevokeClient(
+                properties, new AppleClientSecretGenerator(properties), ObservationRegistry.NOOP);
+        doAnswer(call -> {
+            realClient.revoke(call.getArgument(0));
+            return null;
+        }).when(appleRevokeClient).revoke(anyString());
+    }
+
+    private MockResponse appleError(int status, String error) {
+        return new MockResponse()
+                .setResponseCode(status)
+                .addHeader("Content-Type", "application/json")
+                .setBody("{\"error\":\"" + error + "\"}");
     }
 
     /** 애플로 가입한 사용자 — 카카오 행 대신 애플 행과 보관된 refresh token 을 둔다 */

@@ -13,12 +13,17 @@ import com.momentory.user.infrastructure.OAuthAccountRepository;
 import com.momentory.user.infrastructure.UserRepository;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -53,6 +58,7 @@ import static org.mockito.Mockito.when;
 )
 @Import(KakaoLoginServiceIntegrationTest.KakaoApiClientTestConfiguration.class)
 @Testcontainers(disabledWithoutDocker = true)
+@ExtendWith(OutputCaptureExtension.class)
 class KakaoLoginServiceIntegrationTest {
 
     @Container
@@ -84,6 +90,12 @@ class KakaoLoginServiceIntegrationTest {
 
     @Autowired
     private JwtProperties jwtProperties;
+
+    @Autowired
+    private OAuthAccountRegistrationService registrationService;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
 
     @AfterEach
     void cleanUp() {
@@ -234,6 +246,57 @@ class KakaoLoginServiceIntegrationTest {
         assertThat(userRepository.count()).isZero();
         assertThat(oauthAccountRepository.count()).isZero();
         assertThat(refreshTokenRepository.count()).isZero();
+    }
+
+    /**
+     * 동시 첫 로그인에서 진 쪽은 유일 제약 위반을 일부러 받는다. PostgreSQL 은 그 오류의
+     * 상세에 키 값(소셜 ID)을 실어 보내고 Hibernate 가 오류 문장을 그대로 로그에 남기므로,
+     * 드라이버가 상세를 빼는 설정({@code logServerErrorDetail: false})이 꺼지면 이 테스트가 실패한다.
+     */
+    @Test
+    void doesNotLogSocialIdWhenAccountCreationViolatesUniqueConstraint(CapturedOutput output) {
+        String socialId = "social-id-must-not-be-logged-7731";
+        registrationService.createUserAndAccount(socialId, "first@example.com");
+
+        assertThatThrownBy(() -> registrationService.createUserAndAccount(socialId, "second@example.com"))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .satisfies(exception -> assertThat(messagesOf(exception))
+                        .contains("uk_oauth_accounts_provider_provider_user_id")
+                        .doesNotContain(socialId));
+
+        // 제약 이름은 남아야 원인을 찾을 수 있다. 값은 남으면 안 된다
+        assertThat(output).contains("uk_oauth_accounts_provider_provider_user_id");
+        assertThat(output).doesNotContain(socialId);
+    }
+
+    /** CHECK 위반의 상세에는 실패한 행 전체가 실린다. 일기 표라면 본문이 그대로 들어간다. */
+    @Test
+    void doesNotExposeFailingRowWhenCheckConstraintIsViolated(CapturedOutput output) {
+        User user = userRepository.saveAndFlush(User.create());
+        String diaryBody = "diary-body-must-not-be-logged-4409";
+
+        try {
+            assertThatThrownBy(() -> jdbcTemplate.update("""
+                    INSERT INTO diaries (user_id, original, primary_emotion, emotion_classification_changed)
+                    VALUES (?, ?, 'CALM', TRUE)
+                    """, user.getId(), diaryBody))
+                    .isInstanceOf(DataIntegrityViolationException.class)
+                    .satisfies(exception -> assertThat(messagesOf(exception))
+                            .contains("ck_diary_emotion_change_snapshot")
+                            .doesNotContain(diaryBody));
+        } finally {
+            jdbcTemplate.update("DELETE FROM diaries WHERE user_id = ?", user.getId());
+        }
+
+        assertThat(output).doesNotContain(diaryBody);
+    }
+
+    private String messagesOf(Throwable throwable) {
+        StringBuilder messages = new StringBuilder();
+        for (Throwable current = throwable; current != null; current = current.getCause()) {
+            messages.append(current.getMessage()).append('\n');
+        }
+        return messages.toString();
     }
 
     private void givenKakaoUser(String providerUserId, String email) {

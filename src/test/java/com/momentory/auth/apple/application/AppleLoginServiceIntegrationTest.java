@@ -25,6 +25,8 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -43,8 +45,12 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @SpringBootTest(
@@ -93,7 +99,7 @@ class AppleLoginServiceIntegrationTest {
     @Autowired
     private OAuthAccountRepository oauthAccountRepository;
 
-    @Autowired
+    @MockitoSpyBean
     private RefreshTokenRepository refreshTokenRepository;
 
     @Autowired
@@ -106,7 +112,7 @@ class AppleLoginServiceIntegrationTest {
 
     @AfterEach
     void cleanUp() {
-        reset(identityTokenVerifier, appleTokenClient);
+        reset(identityTokenVerifier, appleTokenClient, refreshTokenRepository);
         refreshTokenRepository.deleteAllInBatch();
         oauthAccountRepository.deleteAllInBatch();
         userRepository.deleteAllInBatch();
@@ -271,6 +277,56 @@ class AppleLoginServiceIntegrationTest {
     }
 
     @Test
+    void exchangesAppleRefreshTokenOutsideTransactionForNewAndExistingUsers() {
+        givenAppleUser("001234.abc", "user@example.com");
+        // Apple 토큰 서버를 기다리는 동안(연결 3초, 읽기 5초) DB 연결을 쥐고 있으면 안 된다.
+        when(appleTokenClient.exchangeRefreshToken(AUTH_CODE)).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive())
+                    .as("Apple 토큰 교환 중 트랜잭션이 열려 있다")
+                    .isFalse();
+            return APPLE_REFRESH_TOKEN;
+        });
+
+        appleLoginService.login("first-token", NONCE, AUTH_CODE);
+        appleLoginService.login("second-token", NONCE, AUTH_CODE);
+
+        verify(appleTokenClient, times(2)).exchangeRefreshToken(AUTH_CODE);
+        assertThat(storedAppleRefreshToken("001234.abc")).isEqualTo(APPLE_REFRESH_TOKEN);
+    }
+
+    @Test
+    void keepsLoginAndStoredTokenWhenExchangeFails() {
+        givenAppleUser("001234.abc", "user@example.com");
+        Long userId = appleLoginService.login("first-token", NONCE, AUTH_CODE).userId();
+        // 교환 클라이언트는 실패를 null로 돌려준다
+        when(appleTokenClient.exchangeRefreshToken(AUTH_CODE)).thenReturn(null);
+
+        AppleLoginResult result = appleLoginService.login("second-token", NONCE, AUTH_CODE);
+
+        assertThat(result.userId()).isEqualTo(userId);
+        assertThat(result.accessToken()).isNotBlank();
+        assertThat(storedAppleRefreshToken("001234.abc")).isEqualTo(APPLE_REFRESH_TOKEN);
+        assertThat(refreshTokenRepository.count()).isEqualTo(2);
+    }
+
+    @Test
+    void doesNotStoreExchangedTokenWhenLoginTransactionFails() {
+        givenAppleUser("001234.abc", "user@example.com");
+        appleLoginService.login("first-token", NONCE, AUTH_CODE);
+        when(appleTokenClient.exchangeRefreshToken(AUTH_CODE)).thenReturn("newer-apple-refresh-token");
+        doThrow(new IllegalStateException("simulated save failure"))
+                .when(refreshTokenRepository).save(any(RefreshToken.class));
+
+        assertThatThrownBy(() -> appleLoginService.login("second-token", NONCE, AUTH_CODE))
+                .isInstanceOf(IllegalStateException.class);
+
+        reset(refreshTokenRepository);
+        // 교환은 성공했어도 로그인이 실패하면 새 토큰 저장도 함께 되돌린다
+        assertThat(storedAppleRefreshToken("001234.abc")).isEqualTo(APPLE_REFRESH_TOKEN);
+        assertThat(refreshTokenRepository.count()).isEqualTo(1);
+    }
+
+    @Test
     void doesNotPersistUserOrRefreshTokenWhenIdentityTokenIsInvalid() {
         when(identityTokenVerifier.verify("invalid-token", NONCE)).thenThrow(new AppleApiException(
                 AppleApiErrorCode.INVALID_IDENTITY_TOKEN,
@@ -288,6 +344,12 @@ class AppleLoginServiceIntegrationTest {
     private void givenAppleUser(String providerUserId, String email) {
         when(identityTokenVerifier.verify(anyString(), anyString()))
                 .thenReturn(new AppleUserInfo(providerUserId, email));
+    }
+
+    private String storedAppleRefreshToken(String providerUserId) {
+        return oauthAccountRepository.findByProviderAndProviderUserId(OAuthProvider.APPLE, providerUserId)
+                .orElseThrow()
+                .getAppleRefreshToken();
     }
 
     private String sha256(String value) throws Exception {

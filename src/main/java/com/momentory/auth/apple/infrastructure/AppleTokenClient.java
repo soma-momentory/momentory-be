@@ -29,7 +29,7 @@ import java.util.regex.Pattern;
  * <p><b>실패해도 로그인을 막지 않는다.</b> 이 교환은 「나중에 탈퇴할 수 있게」 하는
  * 준비일 뿐이고, 지금 로그인하려는 사용자와는 무관하다 — 애플 토큰 서버가 잠시
  * 흔들린다고 로그인을 거절하면 잃는 것이 더 크다. 그래서 호출부가 실패를
- * {@code null} 로 받아 넘긴다({@link AppleLoginTransactionService}).
+ * {@code null} 로 받아 넘긴다({@code AppleLoginService}).
  */
 @Component
 public class AppleTokenClient {
