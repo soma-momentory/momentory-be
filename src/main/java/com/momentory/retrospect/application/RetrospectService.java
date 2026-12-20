@@ -1,5 +1,6 @@
 package com.momentory.retrospect.application;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -33,6 +34,7 @@ import com.momentory.retrospect.domain.Phase;
 import com.momentory.retrospect.domain.RetrospectState;
 import com.momentory.retrospect.domain.RetrospectStatus;
 import com.momentory.retrospect.domain.TopicType;
+import com.momentory.retrospect.domain.TurnBudget;
 import com.momentory.retrospect.domain.WishSentiment;
 import com.momentory.retrospect.domain.safety.SafetyLevel;
 import com.momentory.retrospect.infrastructure.persistence.Retrospect;
@@ -59,6 +61,9 @@ import com.momentory.user.infrastructure.UserRepository;
 @Service
 public class RetrospectService {
 
+    /** 턴 마감의 기본값 — 앱의 요청 한도 45초에서 저장과 응답에 쓸 7초를 남겼다. */
+    static final Duration DEFAULT_TURN_DEADLINE = Duration.ofSeconds(38);
+
     private record SessionKey(Long userId, Long retrospectId) {
     }
 
@@ -83,6 +88,7 @@ public class RetrospectService {
     private final Set<Long> judgeUserIds;
     private final Set<Long> strategyUserIds;
     private final boolean strategyAllUsers;
+    private final Duration turnDeadline;
 
     public RetrospectService(TransactionTemplate transactions, RetrospectEngine engine,
             RetrospectRepository retrospectRepository,
@@ -95,7 +101,8 @@ public class RetrospectService {
             DispositionObservationRecorder dispositionObservations, DispositionStart dispositionStart,
             @Value("${momentory.judge.user-ids:}") Set<Long> judgeUserIds,
             @Value("${momentory.strategy.user-ids:}") Set<Long> strategyUserIds,
-            @Value("${momentory.strategy.all-users:false}") boolean strategyAllUsers) {
+            @Value("${momentory.strategy.all-users:false}") boolean strategyAllUsers,
+            @Value("${momentory.retrospect.turn-deadline:}") Duration turnDeadline) {
         this.transactions = transactions;
         this.engine = engine;
         this.retrospectRepository = retrospectRepository;
@@ -115,6 +122,15 @@ public class RetrospectService {
         this.judgeUserIds = Set.copyOf(judgeUserIds);
         this.strategyUserIds = Set.copyOf(strategyUserIds);
         this.strategyAllUsers = strategyAllUsers;
+        this.turnDeadline = turnDeadlineOrDefault(turnDeadline);
+    }
+
+    /**
+     * 설정이 없거나 빈 값이거나(기간으로 바뀌지 않아 null 로 들어온다) 0 이하이면 기본 마감을 쓴다. 마감이 없으면
+     * 턴마다 실패하고, 0 이하이면 마지막 턴이 늘 대체 일기로 끝난다 — 설정 실수가 그렇게 번지지 않게 한다.
+     */
+    static Duration turnDeadlineOrDefault(Duration configured) {
+        return configured != null && configured.isPositive() ? configured : DEFAULT_TURN_DEADLINE;
     }
 
     /**
@@ -191,6 +207,8 @@ public class RetrospectService {
     /** 조회와 저장 사이에 AI를 기다리는 동안에는 연결을 빌리지 않는다. */
     @Transactional(propagation = Propagation.NEVER)
     public ReplyDto handle(Long userId, Long id, TurnCommand command) {
+        // 앱이 기다리는 시간은 요청을 보낸 때부터 흐른다. 잠금을 기다린 시간도 이 턴의 예산에서 나간다.
+        TurnBudget budget = TurnBudget.startingNow(turnDeadline);
         // 같은 사용자의 같은 회고만 순서대로 처리한다. 대기 중에는 DB 연결을 점유하지 않는다.
         ReentrantLock lock = turnLocks.get(new SessionKey(userId, id), key -> new ReentrantLock(true));
         Retrospect queued = null;
@@ -199,7 +217,7 @@ public class RetrospectService {
                 queued = transactions.execute(tx -> requireSession(userId, id));
                 // 위기 발화는 앞선 AI 호출이 회고를 완료하기 전에 즉시 처리한다.
                 if (engine.requiresImmediateGuidance(command)) {
-                    return processTurn(queued, command);
+                    return processTurn(queued, command, budget);
                 }
                 lock.lockInterruptibly();
             }
@@ -213,7 +231,7 @@ public class RetrospectService {
                     && current.getStatus() != RetrospectStatus.IN_PROGRESS
                     && engine.isConversationInput(codec.deserialize(queued.getStateJson()), command)) {
                 // 접수 당시 진행 중이던 발화는 기존 안전 평가를 한 번 받는다. 완료 상태를 다시 열지는 않는다.
-                return processTurn(queued, command);
+                return processTurn(queued, command, budget);
             }
             if (queued != null && current.getStatus() == RetrospectStatus.IN_PROGRESS && changed(queued, current)) {
                 // 이전 질문의 선택지 번호를 재사용하거나, 보지 못한 위기 안내를 자동 해제하지 않는다.
@@ -222,7 +240,7 @@ public class RetrospectService {
                     throw new StaleTurnException();
                 }
             }
-            return processTurn(current, command);
+            return processTurn(current, command, budget);
         } finally {
             lock.unlock();
         }
@@ -233,13 +251,15 @@ public class RetrospectService {
                 || !current.getStateJson().equals(original.getStateJson());
     }
 
-    private ReplyDto processTurn(Retrospect original, TurnCommand command) {
+    private ReplyDto processTurn(Retrospect original, TurnCommand command, TurnBudget budget) {
         Long userId = original.getUserId();
         Instant receivedAt = Instant.now();
         RetrospectState state = codec.deserialize(original.getStateJson());
         if (state.phase().isTerminal()) {
             return ReplyDto.alreadyFinished(state.phase());
         }
+        // 마지막 턴의 감정 추출 · 일기 쓰기는 이 예산에서 읽기 한도를 받는다.
+        state.turnBudget(budget);
         // 행동 추천 스텝에서만(지연) 부른다 — actioncard 컨텍스트가 비슷한 상황 이전 카드를 찾는다.
         state.priorCardFinder(situation -> priorActionCardRecommender.findSimilar(userId, situation));
         // 턴 판단은 대상 계정에만 켠다 — 대화 원문이 외부 판단 모델로 나가기 때문이다.

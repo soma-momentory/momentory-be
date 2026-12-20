@@ -9,6 +9,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 import com.momentory.retrospect.application.metering.LlmUsageLogger;
 import com.momentory.retrospect.domain.Emotion;
@@ -66,6 +70,59 @@ class RetrospectEngineTest {
             reply = engine.handle(state, TurnCommand.text("팀원이 자꾸 말을 끊어서 속상했어요."));
         }
         return reply;
+    }
+
+    /** {@code llm-usage} 로그에 대체(pool=true)로 남은 역할 이름을 순서대로 모은다. */
+    private List<String> substitutedRoles(Runnable scenario) {
+        var usageLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger("llm-usage");
+        var appender = new ListAppender<ILoggingEvent>();
+        appender.start();
+        usageLog.addAppender(appender);
+        try {
+            scenario.run();
+        } finally {
+            usageLog.detachAppender(appender);
+        }
+        return appender.list.stream().map(ILoggingEvent::getFormattedMessage)
+                .filter(line -> line.contains("pool=true"))
+                .map(line -> line.replaceAll(".*role=(\\S+).*", "$1")).toList();
+    }
+
+    @Test
+    @DisplayName("AI 실패로 나간 대체 답은 의도한 고정 턴과 다른 이름으로 기록된다")
+    void aiFailureIsRecordedUnderADifferentNameFromScriptedTurns() {
+        List<String> roles = substitutedRoles(() -> {
+            start();
+            fake.failDiaryChat = true;
+            engine.handle(state, TurnCommand.text("오늘 산책을 다녀왔어요."));
+        });
+
+        assertThat(roles).containsExactly("AI-G2-fallback", "AI-G2-failed");
+    }
+
+    @Test
+    @DisplayName("감정 추출과 일기 쓰기가 실패해 대체 일기가 나가면 그 사실이 각각 기록된다")
+    void failedExtractionAndFallbackDiaryAreRecorded() {
+        List<String> roles = substitutedRoles(() -> {
+            start();
+            fake.failExtract = true;
+            fake.failDiary = true;
+            engine.handle(state, TurnCommand.text("이제 그만할래"));
+        });
+
+        assertThat(roles).containsExactly("AI-G2-fallback", "AI-G1-failed", "AI-G4-failed");
+        assertThat(state.phase()).isEqualTo(Phase.COMPLETE);
+    }
+
+    @Test
+    @DisplayName("추출과 일기 쓰기가 성공한 완료 턴에는 실패 기록이 남지 않는다")
+    void successfulCompletionLeavesNoFailureRecord() {
+        List<String> roles = substitutedRoles(() -> {
+            start();
+            engine.handle(state, TurnCommand.text("이제 그만할래"));
+        });
+
+        assertThat(roles).containsExactly("AI-G2-fallback");
     }
 
     @Test
