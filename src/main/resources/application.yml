@@ -14,6 +14,16 @@ spring:
   flyway:
     enabled: true
     clean-disabled: true
+    # db/callback에는 버전 없는 콜백(beforeEachMigrate.sql)만 둔다. db/migration에 두지 않는 이유: 홈서버 배포기가
+    # jar의 db/migration 파일 수와 이름(V숫자__이름.sql)을 검사해서, 다른 파일이 하나라도 있으면 릴리스를 거부한다.
+    locations: classpath:db/migration,classpath:db/callback
+  datasource:
+    hikari:
+      data-source-properties:
+        # PostgreSQL이 오류에 붙여 보내는 상세(유일 제약 위반의 키 값, CHECK와 NOT NULL 위반의 행 전체)를
+        # 예외 문장에서 뺀다. Hibernate와 기본 오류 로그가 그 문장을 그대로 남기므로, 켜 두면 소셜 ID나
+        # 일기와 편지 본문이 로그에 들어갈 수 있다. 제약 이름과 SQLSTATE는 그대로 남는다.
+        logServerErrorDetail: false
 
 app:
   time-zone: Asia/Seoul
