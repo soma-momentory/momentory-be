@@ -168,6 +168,24 @@ class RetrospectEngineStrategyTest {
     }
 
     @Test
+    void aFailedStrategyReplyIsRecordedAsAnAiFailureNotAScriptedTurn() {
+        var usageLog = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger("llm-usage");
+        var appender = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        appender.start();
+        usageLog.addAppender(appender);
+        try {
+            reply = null;
+            say("오늘 시험 쳤는데 망한 거 같아", plain());
+        } finally {
+            usageLog.detachAppender(appender);
+        }
+
+        assertThat(appender.list).extracting(event -> event.getFormattedMessage())
+                .filteredOn(line -> line.contains("pool=true"))
+                .singleElement().asString().contains("role=AI-G2-failed");
+    }
+
+    @Test
     void dropsTheNameTheWriterPutInFrontOfTheReplyAndTheQuestion() {
         reply = wrote("정민님, 오늘 시험을 치르셨군요.", "정민님, 시험을 치르면서 어떤 기분이 드셨어요?");
 

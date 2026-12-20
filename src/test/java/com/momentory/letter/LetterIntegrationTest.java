@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -53,6 +54,7 @@ import com.momentory.diary.application.DiaryService;
 import com.momentory.diary.domain.Diary;
 import com.momentory.diary.infrastructure.DiaryRepository;
 import com.momentory.letter.application.LetterGenerator;
+import com.momentory.letter.application.LetterRecovery;
 import com.momentory.letter.application.LetterService;
 import com.momentory.letter.domain.Letter;
 import com.momentory.letter.domain.LetterAction;
@@ -122,6 +124,7 @@ class LetterIntegrationTest {
     @Autowired ApplicationEventPublisher events;
     @Autowired LetterGenerator generator;
     @Autowired LetterService letterService;
+    @Autowired LetterRecovery recovery;
     @Autowired DiaryService diaryService;
     @Autowired NeedActionCatalog catalog;
     @Autowired SafetyPolicy safetyPolicy;
@@ -632,6 +635,23 @@ class LetterIntegrationTest {
 
         verify(writer, never()).writeBody(any());
         verify(writer, never()).pickActionIds(any(), anyList());
+    }
+
+    @Test
+    void recoveryRegeneratesLetterLeftByDeployWithGateOffAndPicturesOff() {
+        when(writer.writeBody(any())).thenReturn(Optional.of(new Body(USER_WORD, "관점", "질문")));
+        User user = userRepository.saveAndFlush(User.create());
+        Diary diary = diaryOf(user, false);
+        Letter letter = letterRepository.save(Letter.pending(user.getId(), diary.getId(), yesterday()));
+        // 배포 때 큐와 함께 버려진 작업 — 행만 PENDING 으로 20분 남아 있다.
+        jdbc.update("update letters set updated_at = now() - interval '20 minutes' where id = ?", letter.getId());
+
+        assertThat(recovery.recover()).isEqualTo(1);
+
+        await().atMost(Duration.ofSeconds(10)).until(() -> letterRepository.findById(letter.getId())
+                .map(l -> l.getStatus() == LetterStatus.READY).orElse(false));
+        verify(writer, times(1)).writeBody(any());
+        assertThat(jdbc.queryForObject("select count(*) from letter_pictures", Integer.class)).isZero();
     }
 
     @Test

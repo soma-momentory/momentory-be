@@ -33,8 +33,8 @@ class GeminiDiaryChatAssistantTest {
     @Test
     void retriesTransientFailureOnceAndUsesContextualEmpathy() {
         when(client.attempt(any(), eq(DiaryTurn.class), any()))
-                .thenReturn(GeminiApiClient.Attempt.failed(true))
-                .thenReturn(new GeminiApiClient.Attempt<>(Optional.of(turn), false));
+                .thenReturn(GeminiApiClient.Attempt.failed(GeminiApiClient.Outcome.HTTP_5XX))
+                .thenReturn(new GeminiApiClient.Attempt<>(Optional.of(turn), GeminiApiClient.Outcome.OK));
 
         assertThat(assistant.turn(new RetrospectState("retry"), "친구가 생일을 챙겨줘 고마웠어요."))
                 .contains(turn);
@@ -44,7 +44,7 @@ class GeminiDiaryChatAssistantTest {
     @Test
     void doesNotRetrySuccessfulResponse() {
         when(client.attempt(any(), eq(DiaryTurn.class), any()))
-                .thenReturn(new GeminiApiClient.Attempt<>(Optional.of(turn), false));
+                .thenReturn(new GeminiApiClient.Attempt<>(Optional.of(turn), GeminiApiClient.Outcome.OK));
         assertThat(assistant.turn(new RetrospectState("success"), "고마웠어요.")).contains(turn);
         verify(client).attempt(any(), eq(DiaryTurn.class), any());
     }
@@ -52,7 +52,7 @@ class GeminiDiaryChatAssistantTest {
     @Test
     void doesNotRetryNonRetryableFailure() {
         when(client.attempt(any(), eq(DiaryTurn.class), any()))
-                .thenReturn(GeminiApiClient.Attempt.failed(false));
+                .thenReturn(GeminiApiClient.Attempt.failed(GeminiApiClient.Outcome.BLOCKED));
         assertThat(assistant.turn(new RetrospectState("blocked"), "사용자 답변")).isEmpty();
         verify(client).attempt(any(), eq(DiaryTurn.class), any());
     }
@@ -60,7 +60,7 @@ class GeminiDiaryChatAssistantTest {
     @Test
     void stopsAfterTwoTransientFailures() {
         when(client.attempt(any(), eq(DiaryTurn.class), any()))
-                .thenReturn(GeminiApiClient.Attempt.failed(true));
+                .thenReturn(GeminiApiClient.Attempt.failed(GeminiApiClient.Outcome.HTTP_5XX));
         assertThat(assistant.turn(new RetrospectState("failure"), "사용자 답변")).isEmpty();
         verify(client, times(2)).attempt(any(), eq(DiaryTurn.class), any());
     }

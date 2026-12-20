@@ -8,6 +8,7 @@ import com.momentory.retrospect.domain.ScheduleItem;
 
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Size;
 
 /**
  * 회고 시작 요청 (채팅흐름_v2) — 시작 시 감정을 고르지 않는다.
@@ -19,10 +20,13 @@ import jakarta.validation.Valid;
  */
 public record StartRetrospectRequest(
         @Schema(description = "오늘의 일정 목록(각 항목에 감정 태그). 비우면 '오늘 하루' 회고")
+        @Size(max = 100, message = "일정은 100개까지 보낼 수 있어요.")
         List<@Valid ScheduleItemRequest> schedules,
-        @Schema(description = "호칭 프리픽스(선택)", example = "지은")
+        @Schema(description = "호칭 프리픽스(선택)", example = "지은", maxLength = 30)
+        @Size(max = 30, message = "nickname은 최대 30자입니다.")
         String nickname,
-        @Schema(description = "관심분야(선택)", example = "취업 준비")
+        @Schema(description = "관심분야(선택)", example = "취업 준비", maxLength = 100)
+        @Size(max = 100, message = "interest는 최대 100자입니다.")
         String interest) {
 
     /** @throws InvalidStartException 넣은 일정의 이름·감정 키가 잘못됐으면 */

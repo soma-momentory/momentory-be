@@ -40,6 +40,7 @@ import org.testcontainers.utility.DockerImageName;
 
 import com.momentory.auth.token.application.AccessTokenIssuer;
 import com.momentory.diary.infrastructure.DiaryRepository;
+import com.momentory.report.domain.WeeklyReportRules;
 import com.momentory.report.infrastructure.WeeklyReportWritingRepository;
 import com.momentory.report.infrastructure.ai.GeminiWeeklyReportWriter;
 import com.momentory.restrecord.domain.RestContent;
@@ -175,6 +176,75 @@ class WeeklyReportV2ApiIntegrationTest {
     }
 
     @Test
+    @DisplayName("같은 주를 두 곳에서 동시에 처음 열면 글은 한 번만 만들고 두 화면이 같은 표지를 받는다")
+    void concurrentFirstOpensShareOneWriting() throws Exception {
+        seedDiary(retrospect("친구랑 오랜만에 한참 웃었다", Emotion.CALM, "친구와 저녁"), Emotion.CALM, SUNDAY);
+        // 두 요청이 모두 작성 단계에 들어와야 풀린다. 한쪽만 들어오면 3초 뒤 풀려 진행한다.
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(2);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        when(writer.write(any(), any(), any(), any())).thenAnswer(inv -> {
+            int n = calls.incrementAndGet();
+            entered.countDown();
+            entered.await(3, java.util.concurrent.TimeUnit.SECONDS);
+            return Optional.of(new GeminiWeeklyReportWriter.Draft("웃음이 많았던 한 주예요 " + n, null, null, null));
+        });
+
+        List<String> covers = openTogether("2026-08-19", "2026-08-19");
+
+        verify(writer, times(1)).write(any(), any(), any(), any());
+        org.assertj.core.api.Assertions.assertThat(covers).hasSize(2).containsOnly("웃음이 많았던 한 주예요 1");
+        org.assertj.core.api.Assertions.assertThat(writingRepository.count()).isOne();
+        org.assertj.core.api.Assertions.assertThat(writingRepository.findAll().get(0).getCoverLine())
+                .isEqualTo("웃음이 많았던 한 주예요 1");
+    }
+
+    @Test
+    @DisplayName("함께 기다린 작성이 실패하면 둘 다 대체 표지를 받고, 그다음 요청은 다시 쓴다")
+    void sharedFailureFallsBackAndNextOpenRetries() throws Exception {
+        seedDiary(retrospect("친구랑 오랜만에 한참 웃었다", Emotion.CALM, "친구와 저녁"), Emotion.CALM, SUNDAY);
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(2);
+        when(writer.write(any(), any(), any(), any())).thenAnswer(inv -> {
+            entered.countDown();
+            entered.await(3, java.util.concurrent.TimeUnit.SECONDS);
+            return Optional.empty();
+        });
+
+        List<String> covers = openTogether("2026-08-19", "2026-08-19");
+
+        verify(writer, times(1)).write(any(), any(), any(), any());
+        org.assertj.core.api.Assertions.assertThat(covers).containsOnly("이 주에 일기를 1편 남겼어요");
+        org.assertj.core.api.Assertions.assertThat(writingRepository.count()).isZero();
+        when(writer.write(any(), any(), any(), any())).thenReturn(Optional.of(DRAFT));
+        open("2026-08-19").andExpect(jsonPath("$.coverLine").value(DRAFT.coverLine()));
+        verify(writer, times(2)).write(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("다른 주의 첫 조회는 서로 기다리지 않고 함께 쓴다")
+    void differentWeeksAreWrittenInParallel() throws Exception {
+        seedDiary(retrospect("친구랑 오랜만에 한참 웃었다", Emotion.CALM, "친구와 저녁"), Emotion.CALM, SUNDAY);
+        seedDiary(retrospect("어깨가 가벼워진 기분이었다", Emotion.PROUD, "발표"), Emotion.PROUD, SUNDAY.plusDays(7));
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(2);
+        // 두 작성이 각자 상대가 들어온 것을 봐야 한다. 마지막 값만 남기면 줄을 서서 돌아도 통과한다.
+        java.util.concurrent.atomic.AtomicInteger together = new java.util.concurrent.atomic.AtomicInteger();
+        when(writer.write(any(), any(), any(), any())).thenAnswer(inv -> {
+            entered.countDown();
+            if (entered.await(3, java.util.concurrent.TimeUnit.SECONDS)) {
+                together.incrementAndGet();
+            }
+            return Optional.of(new GeminiWeeklyReportWriter.Draft("한 주의 표지 " + inv.getArgument(1), null, null, null));
+        });
+
+        List<String> covers = openTogether("2026-08-19", "2026-08-26");
+
+        org.assertj.core.api.Assertions.assertThat(together.get()).as("두 작성이 함께 돌았다").isEqualTo(2);
+        verify(writer, times(2)).write(any(), any(), any(), any());
+        org.assertj.core.api.Assertions.assertThat(covers)
+                .containsExactly("한 주의 표지 2026-08-16", "한 주의 표지 2026-08-23");
+        org.assertj.core.api.Assertions.assertThat(writingRepository.count()).isEqualTo(2);
+    }
+
+    @Test
     @DisplayName("AI 가 실패하면 저장하지 않고 대체 표지만 보여 주며, 다음에 열 때 다시 시도한다")
     void fallsBackWithoutSaving() throws Exception {
         seedDiary(retrospect("친구랑 오랜만에 한참 웃었다", Emotion.CALM, "친구와 저녁"), Emotion.CALM, SUNDAY);
@@ -202,6 +272,67 @@ class WeeklyReportV2ApiIntegrationTest {
                 .andExpect(jsonPath("$.goodWords").doesNotExist())
                 .andExpect(jsonPath("$.helpResources.length()").value(safetyPolicy.resources().size()));
         verify(writer, never()).write(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("대화에 안내 문구가 남지 않았어도 그날 안전 기록이 있으면 위기 주다(편지와 같은 기준)")
+    void safetyRecordWithoutGuidanceMakesCrisisWeek() throws Exception {
+        // 「이어서 얘기하기」로 안내 문구가 지워진 대화다. 문구는 없고 안전 기록만 남았다.
+        seedDiary(retrospect("회사에서 하루 종일 정신이 없었다", Emotion.SAD, "야근"), Emotion.SAD, SUNDAY.plusDays(1));
+        seedDiary(retrospect("친구랑 오랜만에 한참 웃었다", Emotion.CALM, "친구와 저녁"), Emotion.CALM, SUNDAY.plusDays(4));
+        seedSafetyRecord(SUNDAY.plusDays(1));
+
+        open("2026-08-19").andExpect(status().isOk())
+                .andExpect(jsonPath("$.tone").value("CRISIS"))
+                .andExpect(jsonPath("$.coverLine").value(WeeklyReportRules.QUIET_COVER_LINE))
+                .andExpect(jsonPath("$.goodWords").doesNotExist())
+                // 안전 기록이 있는 날의 말은 꺼내지 않고, 그 뒤 날의 말은 그대로 둔다.
+                .andExpect(jsonPath("$.words.length()").value(1))
+                .andExpect(jsonPath("$.words[0].date").value("2026-08-20"))
+                .andExpect(jsonPath("$.helpResources.length()").value(safetyPolicy.resources().size()));
+        verify(writer, never()).write(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("직접 쓴 일기의 날도 그날 안전 기록이 있으면 위기 주다")
+    void writtenDiaryDayWithSafetyRecordIsCrisis() throws Exception {
+        seedWrittenDiary("오늘은 하루 종일 아무것도 손에 잡히지 않았다.", SUNDAY.plusDays(2));
+        seedSafetyRecord(SUNDAY.plusDays(2));
+
+        open("2026-08-19").andExpect(status().isOk())
+                .andExpect(jsonPath("$.tone").value("CRISIS"))
+                .andExpect(jsonPath("$.words.length()").value(0))
+                .andExpect(jsonPath("$.helpResources.length()").value(safetyPolicy.resources().size()));
+        verify(writer, never()).write(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("일기 날 뒤 같은 주에 남은 안전 기록도 편지처럼 그 일기 날을 위기로 본다")
+    void safetyRecordLaterInTheWeekMakesEarlierDiaryDayCrisis() throws Exception {
+        // 수요일 회고는 위기 안내에서 멈춰 일기가 없다. 월요일 일기의 편지는 이 기록 때문에 조용한 편지가 된다.
+        seedDiary(retrospect("친구랑 오랜만에 한참 웃었다", Emotion.CALM, "친구와 저녁"), Emotion.CALM, SUNDAY.plusDays(1));
+        seedSafetyRecord(SUNDAY.plusDays(3));
+
+        open("2026-08-19").andExpect(status().isOk())
+                .andExpect(jsonPath("$.tone").value("CRISIS"))
+                .andExpect(jsonPath("$.words.length()").value(0))
+                .andExpect(jsonPath("$.helpResources.length()").value(safetyPolicy.resources().size()));
+        verify(writer, never()).write(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("다른 주의 안전 기록은 이 주를 위기로 만들지 않는다")
+    void safetyRecordInOtherWeeksDoesNotMakeCrisisWeek() throws Exception {
+        seedDiary(retrospect("친구랑 오랜만에 한참 웃었다", Emotion.CALM, "친구와 저녁"), Emotion.CALM, SUNDAY.plusDays(1));
+        seedSafetyRecord(SUNDAY.minusDays(1));
+        seedSafetyRecord(SUNDAY.plusDays(7));
+
+        open("2026-08-19").andExpect(status().isOk())
+                .andExpect(jsonPath("$.tone").value("NORMAL"))
+                .andExpect(jsonPath("$.coverLine").value(DRAFT.coverLine()))
+                .andExpect(jsonPath("$.words.length()").value(1))
+                .andExpect(jsonPath("$.helpResources.length()").value(0));
+        verify(writer, times(1)).write(any(), any(), any(), any());
     }
 
     @Test
@@ -235,6 +366,25 @@ class WeeklyReportV2ApiIntegrationTest {
         mockMvc.perform(get("/api/v2/reports/weekly")).andExpect(status().isUnauthorized());
     }
 
+    /** 여러 스레드에서 동시에 열고 각 응답의 표지를 날짜 순서대로 모은다. */
+    private List<String> openTogether(String... dates) throws Exception {
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(dates.length);
+        try {
+            List<java.util.concurrent.Future<String>> responses = new java.util.ArrayList<>();
+            for (String date : dates) {
+                responses.add(pool.submit(() -> com.jayway.jsonpath.JsonPath.read(open(date)
+                        .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(), "$.coverLine")));
+            }
+            List<String> covers = new java.util.ArrayList<>();
+            for (java.util.concurrent.Future<String> response : responses) {
+                covers.add(response.get(20, java.util.concurrent.TimeUnit.SECONDS));
+            }
+            return covers;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private ResultActions open(String date) throws Exception {
         return mockMvc.perform(authorized(get("/api/v2/reports/weekly").param("date", date)));
     }
@@ -261,6 +411,24 @@ class WeeklyReportV2ApiIntegrationTest {
                 INSERT INTO diaries (user_id, retrospect_id, original, primary_emotion, emotions, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """, user.getId(), retrospect.getId(), "본문", emotion.name(), null, at, at);
+    }
+
+    /** 직접 쓴 일기 — 회고 없이 정오(KST)에 썼다. */
+    private void seedWrittenDiary(String original, LocalDate date) {
+        OffsetDateTime at = OffsetDateTime.ofInstant(Instant.parse(date + "T03:00:00Z"), ZoneOffset.UTC);
+        jdbcTemplate.update("""
+                INSERT INTO diaries (user_id, original, primary_emotion, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """, user.getId(), original, Emotion.SAD.name(), at, at);
+    }
+
+    /** 그날 저녁(KST 18시) 위기 안내가 나간 안전 기록 — 회고 턴이 남기는 것과 같은 줄이다. */
+    private void seedSafetyRecord(LocalDate date) {
+        Retrospect stopped = retrospectRepository.saveAndFlush(Retrospect.start(user.getId(),
+                RetrospectStatus.IN_PROGRESS, null, codec.serialize(new RetrospectState("stopped"))));
+        jdbcTemplate.update("insert into safety_events (user_id, retrospect_id, level, occurred_at) values (?, ?, 'RISK', ?)",
+                user.getId(), stopped.getId(),
+                OffsetDateTime.ofInstant(Instant.parse(date + "T09:00:00Z"), ZoneOffset.UTC));
     }
 
     private void seedRest(RestContent content, LocalDate date, boolean completed, RestMood mood) {

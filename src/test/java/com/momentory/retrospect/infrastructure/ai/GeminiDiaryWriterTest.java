@@ -36,6 +36,48 @@ class GeminiDiaryWriterTest {
     }
 
     @Test
+    void onTheFinalTurnTheDraftMayUseAllTheTimeLeftAndRevisionRunsWhenTenSecondsRemain() {
+        var budget = com.momentory.retrospect.domain.TurnBudget.startingNow(java.time.Duration.ofSeconds(38));
+        state.turnBudget(budget);
+        var shortDraft = draft(List.of("오늘 산책했다."));
+        var longer = draft(List.of("오늘 산책했다.", "바람이 시원했다."));
+        when(client.generateWithin(eq(budget), eq(1), any(), eq(DiaryDraft.class))).thenReturn(Optional.of(shortDraft));
+        when(client.generate(any(), eq(DiaryDraft.class))).thenReturn(Optional.of(longer));
+
+        assertThat(writer.write(state)).contains(new DiaryOutput("오늘 산책했다.\n바람이 시원했다.", null));
+        verify(client).withReadTimeout(GeminiDiaryWriter.REVISION_TIMEOUT);
+    }
+
+    @Test
+    void revisionIsSkippedAndTheFirstDraftKeptWhenTheTurnHasLessThanTenSecondsLeft() {
+        var nanos = new java.util.concurrent.atomic.AtomicLong();
+        var budget = new com.momentory.retrospect.domain.TurnBudget(java.time.Duration.ofSeconds(38), nanos::get);
+        state.turnBudget(budget);
+        when(client.generateWithin(eq(budget), eq(1), any(), eq(DiaryDraft.class))).thenAnswer(call -> {
+            nanos.addAndGet(java.time.Duration.ofSeconds(29).toNanos()); // 초안까지 29초를 썼다. 9초 남았다.
+            return Optional.of(draft(List.of("오늘 산책했다.")));
+        });
+
+        assertThat(writer.write(state)).contains(new DiaryOutput("오늘 산책했다.", null));
+        verify(client, org.mockito.Mockito.never()).generate(any(), any());
+    }
+
+    @Test
+    void eventLinkRepairIsSkippedForTheEngineFallbackWhenTheTurnHasLessThanTenSecondsLeft() {
+        var nanos = new java.util.concurrent.atomic.AtomicLong();
+        var budget = new com.momentory.retrospect.domain.TurnBudget(java.time.Duration.ofSeconds(38), nanos::get);
+        state.turnBudget(budget);
+        state.events(List.of(new com.momentory.retrospect.domain.ExtractedEvent(1, "발표", "발표했다", List.of(1))));
+        when(client.generateWithin(eq(budget), eq(1), any(), eq(DiaryDraft.class))).thenAnswer(call -> {
+            nanos.addAndGet(java.time.Duration.ofSeconds(30).toNanos());
+            return Optional.of(new DiaryDraft(List.of(new DiaryDraft.Paragraph(3, "간식", List.of("간식을 먹었다.")))));
+        });
+
+        assertThat(writer.write(state)).isEmpty();
+        verify(client, org.mockito.Mockito.never()).generate(any(), any());
+    }
+
+    @Test
     void excludedEventInFirstPositionIsFilteredByIdentityBeforeAnyParagraphLimit() {
         state.events(List.of(new com.momentory.retrospect.domain.ExtractedEvent(1, "발표", "발표했다", List.of(1)),
                 new com.momentory.retrospect.domain.ExtractedEvent(2, "산책", "산책했다", List.of(1))));
